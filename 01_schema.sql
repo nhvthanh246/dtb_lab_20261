@@ -1,3 +1,9 @@
+-- ============================================================================
+-- SCHEMA CO SO DU LIEU - SAN THUONG MAI DIEN TU (PHIEN BAN CHINH SUA V1)
+-- Tong so bang: 14 bang (giu nguyen carts & cart_id quan he 1-1 voi accounts;
+-- loai bo 2 Partial Unique Index nang cao, chi dung rang buoc SQL chuan)
+-- ============================================================================
+
 -- 1. Accounts
 CREATE TABLE accounts (
     account_id SERIAL NOT NULL,
@@ -18,6 +24,7 @@ CREATE TABLE accounts (
 );
 
 -- 2. Addresses (thuoc tinh da tri cua Accounts)
+-- Quy tac "moi tai khoan co dung 1 dia chi mac dinh" duoc kiem soat boi trigger trg_address_single_default
 CREATE TABLE addresses (
     account_id INT NOT NULL,
     address_name VARCHAR(255) NOT NULL,
@@ -26,11 +33,6 @@ CREATE TABLE addresses (
     CONSTRAINT fk_addresses_account FOREIGN KEY (account_id)
         REFERENCES accounts(account_id)
 );
-
--- Moi tai khoan co toi da 1 dia chi mac dinh
-CREATE UNIQUE INDEX uq_addresses_default
-    ON addresses (account_id)
-    WHERE is_default = TRUE;
 
 -- 3. Shops
 CREATE TABLE shops (
@@ -83,6 +85,7 @@ CREATE TABLE variants (
     type VARCHAR(100) NOT NULL,
     unit_price NUMERIC(12, 2) NOT NULL,
     stock_quantity INT NOT NULL DEFAULT 0,
+    image_url TEXT,
     CONSTRAINT pk_variants PRIMARY KEY (variant_id),
     CONSTRAINT fk_variants_product FOREIGN KEY (product_id)
         REFERENCES products(product_id),
@@ -90,7 +93,7 @@ CREATE TABLE variants (
     CONSTRAINT chk_variants_stock CHECK (stock_quantity >= 0)
 );
 
--- 7. Carts
+-- 7. Carts (quan he 1-1 voi Accounts)
 CREATE TABLE carts (
     cart_id SERIAL NOT NULL,
     customer_id INT NOT NULL,
@@ -203,6 +206,7 @@ CREATE TABLE order_items (
 );
 
 -- 13. Payments
+-- Quy tac "toi da 1 giao dich thanh toan thanh cong/don" duoc kiem soat boi trigger trg_payment_validate
 CREATE TABLE payments (
     payment_id SERIAL NOT NULL,
     order_id INT NOT NULL,
@@ -217,11 +221,6 @@ CREATE TABLE payments (
     CONSTRAINT chk_payments_status CHECK (status IN ('pending', 'success', 'failed')),
     CONSTRAINT chk_payments_amount CHECK (amount >= 0)
 );
-
--- Moi don hang chi duoc co toi da 1 giao dich thanh toan thanh cong
-CREATE UNIQUE INDEX uq_payments_success
-    ON payments (order_id)
-    WHERE status = 'success';
 
 -- 14. Reviews
 CREATE TABLE reviews (

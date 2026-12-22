@@ -1,5 +1,7 @@
 -- ============================================================================
--- PHAN 1: CAC FUNCTION NGHIEP VU
+-- PHAN 1: CAC FUNCTION NGHIEP VU (PHIEN BAN CHINH SUA V1)
+-- Giu nguyen quan he 1-1 Accounts - Carts; loai bo FOR UPDATE, NOT FOUND,
+-- CAST thua, NULLIF va cac doan truy van/kiem tra lap lai; dung UNION cho CTE de quy.
 -- ============================================================================
 
 -- 1. fn_search_products
@@ -23,80 +25,52 @@ RETURNS TABLE (
     category_name VARCHAR(100),
     min_price NUMERIC,
     max_price NUMERIC,
-    total_stock INT,
+    total_stock BIGINT,
+    image_url TEXT,
     avg_rating NUMERIC,
-    rating_count INT,
-    sold_count INT
+    rating_count BIGINT,
+    sold_count BIGINT
 ) AS
 $$
 BEGIN
-    IF (p_category_id IS NOT NULL) THEN
-        RETURN QUERY
-        WITH RECURSIVE sub_categories AS (
-            SELECT c.category_id
-            FROM categories c
-            WHERE c.category_id = p_category_id
-            UNION ALL
-            SELECT c.category_id
-            FROM categories c
-                JOIN sub_categories sc ON c.parent_category_id = sc.category_id
+    RETURN QUERY
+    WITH RECURSIVE sub_categories AS (
+        SELECT c.category_id
+        FROM categories c
+        WHERE c.category_id = p_category_id
+        UNION
+        SELECT c.category_id
+        FROM categories c
+            JOIN sub_categories sc ON c.parent_category_id = sc.category_id
+    )
+    SELECT
+        v.product_id,
+        v.product_name,
+        v.description,
+        v.created_at,
+        v.shop_id,
+        v.shop_name,
+        v.category_id,
+        v.category_name,
+        v.min_price,
+        v.max_price,
+        v.total_stock,
+        v.image_url,
+        v.avg_rating,
+        v.rating_count,
+        v.sold_count
+    FROM v_product_listing v
+    WHERE (p_category_id IS NULL OR v.category_id IN (SELECT sc.category_id FROM sub_categories sc))
+        AND (p_keyword IS NULL OR LOWER(v.product_name) LIKE LOWER('%' || p_keyword || '%'))
+        AND (p_min_rating IS NULL OR v.avg_rating >= p_min_rating)
+        AND EXISTS (
+            SELECT 1
+            FROM variants var
+            WHERE var.product_id = v.product_id
+                AND (p_min_price IS NULL OR var.unit_price >= p_min_price)
+                AND (p_max_price IS NULL OR var.unit_price <= p_max_price)
         )
-        SELECT
-            v.product_id,
-            v.product_name,
-            v.description,
-            v.created_at,
-            v.shop_id,
-            v.shop_name,
-            v.category_id,
-            v.category_name,
-            v.min_price,
-            v.max_price,
-            v.total_stock,
-            v.avg_rating,
-            v.rating_count,
-            v.sold_count
-        FROM v_product_listing v
-        WHERE v.category_id IN (SELECT sc.category_id FROM sub_categories sc)
-            AND (p_keyword IS NULL OR LOWER(v.product_name) LIKE LOWER('%' || p_keyword || '%'))
-            AND (p_min_rating IS NULL OR v.avg_rating >= p_min_rating)
-            AND EXISTS (
-                SELECT 1
-                FROM variants var
-                WHERE var.product_id = v.product_id
-                    AND (p_min_price IS NULL OR var.unit_price >= p_min_price)
-                    AND (p_max_price IS NULL OR var.unit_price <= p_max_price)
-            )
-        ORDER BY v.sold_count DESC, v.product_id ASC;
-    ELSE
-        RETURN QUERY
-        SELECT
-            v.product_id,
-            v.product_name,
-            v.description,
-            v.created_at,
-            v.shop_id,
-            v.shop_name,
-            v.category_id,
-            v.category_name,
-            v.min_price,
-            v.max_price,
-            v.total_stock,
-            v.avg_rating,
-            v.rating_count,
-            v.sold_count
-        FROM v_product_listing v
-        WHERE (p_keyword IS NULL OR LOWER(v.product_name) LIKE LOWER('%' || p_keyword || '%'))
-            AND (p_min_rating IS NULL OR v.avg_rating >= p_min_rating)
-            AND EXISTS (
-                SELECT 1
-                FROM variants var
-                WHERE var.product_id = v.product_id
-                    AND (p_min_price IS NULL OR var.unit_price >= p_min_price)
-                    AND (p_max_price IS NULL OR var.unit_price <= p_max_price)
-            )
-        ORDER BY v.sold_count DESC, v.product_id ASC;
-    END IF;
+    ORDER BY v.sold_count DESC, v.product_id ASC;
 END;
 $$
 LANGUAGE plpgsql
@@ -104,7 +78,8 @@ STABLE;
 
 
 -- 2. fn_add_to_cart
--- Them bien the vao gio hang duy nhat (1-1) cua khach va cong don so luong
+-- Them bien the vao gio hang duy nhat (1-1) cua khach va cong don so luong.
+-- Tra ve cart_id cua khach hang.
 CREATE OR REPLACE FUNCTION fn_add_to_cart(
     IN p_customer_id INT,
     IN p_variant_id INT,
@@ -118,36 +93,27 @@ DECLARE
     v_stock INT;
     v_prod_status VARCHAR(20);
     v_shop_status VARCHAR(20);
-    v_current_qty INT := 0;
+    v_current_qty INT;
+    v_new_qty INT;
 BEGIN
     -- Kiem tra so luong hop le
     IF (p_qty IS NULL OR p_qty <= 0) THEN
         RAISE EXCEPTION 'So luong them vao gio phai lon hon 0';
     END IF;
 
-    -- Kiem tra tai khoan khach hang dang hoat dong
-    SELECT a.status
-    INTO v_acc_status
+    -- Kiem tra tai khoan va lay gio hang duy nhat (1-1) trong 1 truy van
+    SELECT a.status, c.cart_id
+    INTO v_acc_status, v_cart_id
     FROM accounts a
+        JOIN carts c ON c.customer_id = a.account_id
     WHERE a.account_id = p_customer_id;
 
-    IF (NOT FOUND) THEN
-        RAISE EXCEPTION 'Khong tim thay tai khoan khach hang %', p_customer_id;
+    IF (v_cart_id IS NULL) THEN
+        RAISE EXCEPTION 'Khong tim thay tai khoan hoac gio hang cua khach hang %', p_customer_id;
     END IF;
 
     IF (v_acc_status <> 'active') THEN
         RAISE EXCEPTION 'Tai khoan khach hang dang bi khoa';
-    END IF;
-
-    -- Lay va khoa dong gio hang duy nhat cua khach de tranh xung dot dong thoi
-    SELECT c.cart_id
-    INTO v_cart_id
-    FROM carts c
-    WHERE c.customer_id = p_customer_id
-    FOR UPDATE;
-
-    IF (NOT FOUND) THEN
-        RAISE EXCEPTION 'Khong tim thay gio hang cua tai khoan %', p_customer_id;
     END IF;
 
     -- Kiem tra bien the, san pham va shop dang mo ban
@@ -158,7 +124,7 @@ BEGIN
         JOIN shops s ON p.shop_id = s.shop_id
     WHERE v.variant_id = p_variant_id;
 
-    IF (NOT FOUND) THEN
+    IF (v_stock IS NULL) THEN
         RAISE EXCEPTION 'Khong tim thay bien the san pham %', p_variant_id;
     END IF;
 
@@ -166,34 +132,27 @@ BEGIN
         RAISE EXCEPTION 'San pham hoac gian hang hien khong mo ban';
     END IF;
 
-    -- Cong don neu da co trong gio, nguoc lai them moi
-    IF EXISTS (
-        SELECT 1
-        FROM cart_items ci
-        WHERE ci.cart_id = v_cart_id
-            AND ci.variant_id = p_variant_id
-    ) THEN
-        SELECT ci.quantity
-        INTO v_current_qty
-        FROM cart_items ci
-        WHERE ci.cart_id = v_cart_id
-            AND ci.variant_id = p_variant_id;
+    -- Kiem tra ton kho 1 lan duy nhat, sau do cong don hoac them moi vao cart_items
+    SELECT ci.quantity
+    INTO v_current_qty
+    FROM cart_items ci
+    WHERE ci.cart_id = v_cart_id
+        AND ci.variant_id = p_variant_id;
 
-        IF (v_current_qty + p_qty > v_stock) THEN
-            RAISE EXCEPTION 'Tong so luong trong gio vuot qua ton kho hien co (%)', v_stock;
-        END IF;
+    v_new_qty := COALESCE(v_current_qty, 0) + p_qty;
 
+    IF (v_new_qty > v_stock) THEN
+        RAISE EXCEPTION 'So luong trong gio vuot qua ton kho hien co (%)', v_stock;
+    END IF;
+
+    IF (v_current_qty IS NOT NULL) THEN
         UPDATE cart_items
-        SET quantity = quantity + p_qty
+        SET quantity = v_new_qty
         WHERE cart_id = v_cart_id
             AND variant_id = p_variant_id;
     ELSE
-        IF (p_qty > v_stock) THEN
-            RAISE EXCEPTION 'So luong dat vuot qua ton kho hien co (%)', v_stock;
-        END IF;
-
         INSERT INTO cart_items (cart_id, variant_id, quantity)
-        VALUES (v_cart_id, p_variant_id, p_qty);
+        VALUES (v_cart_id, p_variant_id, v_new_qty);
     END IF;
 
     RETURN v_cart_id;
@@ -230,29 +189,19 @@ BEGIN
         RAISE EXCEPTION 'Phi van chuyen khong duoc am';
     END IF;
 
-    -- Kiem tra tai khoan khach hang dang hoat dong
-    SELECT a.status
-    INTO v_acc_status
+    -- Kiem tra tai khoan va lay gio hang duy nhat (1-1) trong 1 truy van
+    SELECT a.status, c.cart_id
+    INTO v_acc_status, v_cart_id
     FROM accounts a
+        JOIN carts c ON c.customer_id = a.account_id
     WHERE a.account_id = p_customer_id;
 
-    IF (NOT FOUND) THEN
-        RAISE EXCEPTION 'Khong tim thay tai khoan khach hang %', p_customer_id;
+    IF (v_cart_id IS NULL) THEN
+        RAISE EXCEPTION 'Khong tim thay tai khoan hoac gio hang cua khach hang %', p_customer_id;
     END IF;
 
     IF (v_acc_status <> 'active') THEN
         RAISE EXCEPTION 'Tai khoan khach hang dang bi khoa, khong the dat hang';
-    END IF;
-
-    -- Khoa gio hang duy nhat cua khach de tranh bam dup dat trung don
-    SELECT c.cart_id
-    INTO v_cart_id
-    FROM carts c
-    WHERE c.customer_id = p_customer_id
-    FOR UPDATE;
-
-    IF (NOT FOUND) THEN
-        RAISE EXCEPTION 'Khong tim thay gio hang cua tai khoan %', p_customer_id;
     END IF;
 
     -- Kiem tra gio hang co it nhat 1 mon thuoc p_shop_id
@@ -275,7 +224,7 @@ BEGIN
         WHERE ad.account_id = p_customer_id
             AND ad.is_default = TRUE;
 
-        IF (NOT FOUND) THEN
+        IF (v_shipping_address IS NULL) THEN
             RAISE EXCEPTION 'Khach hang chua co dia chi giao hang mac dinh';
         END IF;
     ELSE
@@ -291,47 +240,23 @@ BEGIN
         v_shipping_address := p_shipping_address;
     END IF;
 
-    -- Buoc 1: Tao don hang voi voucher_id = NULL va luu snapshot dia chi
-    INSERT INTO orders (
-        shop_id,
-        customer_id,
-        voucher_id,
-        shipment_id,
-        shipping_address,
-        shipping_fee,
-        order_status,
-        created_at,
-        discount_amount,
-        total_amount
-    )
-    VALUES (
-        p_shop_id,
-        p_customer_id,
-        NULL,
-        NULL,
-        v_shipping_address,
-        v_shipping_fee,
-        'Pending confirmation',
-        CURRENT_TIMESTAMP,
-        0,
-        v_shipping_fee
-    )
+    -- Buoc 1: Tao don hang (dung DEFAULT cua bang cho voucher_id, shipment_id, order_status, created_at, discount_amount)
+    INSERT INTO orders (shop_id, customer_id, shipping_address, shipping_fee, total_amount)
+    VALUES (p_shop_id, p_customer_id, v_shipping_address, v_shipping_fee, v_shipping_fee)
     RETURNING order_id INTO v_order_id;
 
-    -- Buoc 2: Chep cac mat hang cua shop vao order_items (sap xep theo variant_id)
-    INSERT INTO order_items (order_id, variant_id, quantity, unit_price, rating)
+    -- Buoc 2: Chep cac mat hang cua shop vao order_items
+    INSERT INTO order_items (order_id, variant_id, quantity, unit_price)
     SELECT
         v_order_id,
         ci.variant_id,
         ci.quantity,
-        v.unit_price,
-        NULL
+        v.unit_price
     FROM cart_items ci
         JOIN variants v ON ci.variant_id = v.variant_id
         JOIN products p ON v.product_id = p.product_id
     WHERE ci.cart_id = v_cart_id
-        AND p.shop_id = p_shop_id
-    ORDER BY ci.variant_id ASC;
+        AND p.shop_id = p_shop_id;
 
     -- Buoc 3: Ap dung voucher (neu co) sau khi da co order_items
     IF (p_voucher_code IS NOT NULL AND TRIM(p_voucher_code) <> '') THEN
@@ -340,7 +265,7 @@ BEGIN
         FROM vouchers vc
         WHERE vc.code = p_voucher_code;
 
-        IF (NOT FOUND) THEN
+        IF (v_voucher_id IS NULL) THEN
             RAISE EXCEPTION 'Khong tim thay ma voucher %', p_voucher_code;
         END IF;
 
@@ -349,14 +274,14 @@ BEGIN
         WHERE order_id = v_order_id;
     END IF;
 
-    -- Buoc 4: Tao ban ghi thanh toan ban dau o trang thai pending
+    -- Buoc 4: Tao ban ghi thanh toan ban dau (DEFAULT status = 'pending', created_at = CURRENT_TIMESTAMP)
     SELECT o.total_amount
     INTO v_total_amount
     FROM orders o
     WHERE o.order_id = v_order_id;
 
-    INSERT INTO payments (order_id, method, status, amount, created_at)
-    VALUES (v_order_id, p_payment_method, 'pending', v_total_amount, CURRENT_TIMESTAMP);
+    INSERT INTO payments (order_id, method, amount)
+    VALUES (v_order_id, p_payment_method, v_total_amount);
 
     -- Buoc 5: Xoa chi cac mat hang vua dat khoi cart_items (khong xoa carts)
     DELETE FROM cart_items
@@ -374,7 +299,7 @@ LANGUAGE plpgsql;
 
 
 -- 4. fn_review_item
--- Xac thuc dung chu don hang, sau do cham sao (order_items) va/hoac them binh luan (reviews)
+-- Xac thuc dung chu don hang & mat hang thuoc don, sau do cham sao va/hoac them binh luan
 CREATE OR REPLACE FUNCTION fn_review_item(
     IN p_customer_id INT,
     IN p_order_id INT,
@@ -386,20 +311,26 @@ RETURNS VOID AS
 $$
 DECLARE
     v_owner_id INT;
+    v_has_comment BOOLEAN;
 BEGIN
+    -- Kiem tra 1 lan duy nhat xem co noi dung binh luan hop le hay khong
+    v_has_comment := (p_comment IS NOT NULL AND TRIM(p_comment) <> '');
+
     -- Phai truyen it nhat 1 trong 2: so sao hoac binh luan
-    IF (p_stars IS NULL AND (p_comment IS NULL OR TRIM(p_comment) = '')) THEN
+    IF (p_stars IS NULL AND NOT v_has_comment) THEN
         RAISE EXCEPTION 'Phai cung cap so sao danh gia hoac noi dung binh luan';
     END IF;
 
-    -- Kiem tra don hang thuoc dung khach hang
+    -- Kiem tra don hang va mat hang trong 1 truy van duy nhat
     SELECT o.customer_id
     INTO v_owner_id
     FROM orders o
-    WHERE o.order_id = p_order_id;
+        JOIN order_items oi ON oi.order_id = o.order_id
+    WHERE o.order_id = p_order_id
+        AND oi.variant_id = p_variant_id;
 
-    IF (NOT FOUND) THEN
-        RAISE EXCEPTION 'Khong tim thay don hang %', p_order_id;
+    IF (v_owner_id IS NULL) THEN
+        RAISE EXCEPTION 'Khong tim thay mat hang % trong don hang %', p_variant_id, p_order_id;
     END IF;
 
     IF (v_owner_id <> p_customer_id) THEN
@@ -412,16 +343,12 @@ BEGIN
         SET rating = p_stars
         WHERE order_id = p_order_id
             AND variant_id = p_variant_id;
-
-        IF (NOT FOUND) THEN
-            RAISE EXCEPTION 'Mat hang % khong co trong don hang %', p_variant_id, p_order_id;
-        END IF;
     END IF;
 
     -- Them binh luan (neu co)
-    IF (p_comment IS NOT NULL AND TRIM(p_comment) <> '') THEN
-        INSERT INTO reviews (order_id, variant_id, created_at, comment)
-        VALUES (p_order_id, p_variant_id, CURRENT_TIMESTAMP, p_comment);
+    IF (v_has_comment) THEN
+        INSERT INTO reviews (order_id, variant_id, comment)
+        VALUES (p_order_id, p_variant_id, p_comment);
     END IF;
 END;
 $$
@@ -429,12 +356,12 @@ LANGUAGE plpgsql;
 
 
 -- ============================================================================
--- PHAN 2: CAC FUNCTION BAO CAO & THONG KE
+-- PHAN 2: CAC FUNCTION BAO CAO & THONG KE THEO KHOANG THOI GIAN
 -- Thong nhat doanh so hang hoa truoc giam gia, khong gom phi van chuyen
 -- ============================================================================
 
 -- 5. fn_revenue_by_shop
--- Thong ke doanh so va so don hoan thanh theo tung shop (sap giam dan kiem Top Shops)
+-- Thong ke doanh so va so don hoan thanh theo tung shop trong khoang ngay (kiem Top Shops)
 CREATE OR REPLACE FUNCTION fn_revenue_by_shop(
     IN p_from_date DATE,
     IN p_to_date DATE
@@ -442,7 +369,7 @@ CREATE OR REPLACE FUNCTION fn_revenue_by_shop(
 RETURNS TABLE (
     shop_id INT,
     shop_name VARCHAR(150),
-    order_count INT,
+    order_count BIGINT,
     total_revenue NUMERIC
 ) AS
 $$
@@ -451,11 +378,12 @@ BEGIN
     SELECT
         s.shop_id,
         s.shop_name,
-        CAST(COUNT(v.order_id) AS INT) AS order_count,
+        COUNT(v.order_id) AS order_count,
         COALESCE(SUM(v.gross_revenue), 0) AS total_revenue
     FROM shops s
         LEFT JOIN v_order_revenue v ON s.shop_id = v.shop_id
-            AND CAST(v.created_at AS DATE) BETWEEN p_from_date AND p_to_date
+            AND v.created_at >= p_from_date
+            AND v.created_at < p_to_date + 1
     GROUP BY s.shop_id, s.shop_name
     ORDER BY total_revenue DESC, s.shop_id ASC;
 END;
@@ -465,7 +393,7 @@ STABLE;
 
 
 -- 6. fn_revenue_by_category
--- Thong ke doanh so theo danh muc, cong don de quy tu danh muc con len danh muc cha
+-- Thong ke doanh so theo danh muc trong khoang ngay, cong don de quy danh muc con len cha
 CREATE OR REPLACE FUNCTION fn_revenue_by_category(
     IN p_from_date DATE,
     IN p_to_date DATE
@@ -479,12 +407,10 @@ $$
 BEGIN
     RETURN QUERY
     WITH RECURSIVE category_tree AS (
-        -- Moi danh muc bao gom chinh no
-        SELECT c.category_id AS root_id, c.category_id AS sub_id
+        SELECT c.category_id AS root_id, c.category_name AS root_name, c.category_id AS sub_id
         FROM categories c
-        UNION ALL
-        -- Mo rong xuong cac danh muc con chau
-        SELECT ct.root_id, c.category_id AS sub_id
+        UNION
+        SELECT ct.root_id, ct.root_name, c.category_id AS sub_id
         FROM category_tree ct
             JOIN categories c ON c.parent_category_id = ct.sub_id
     ),
@@ -497,18 +423,18 @@ BEGIN
             JOIN variants v ON v.variant_id = oi.variant_id
             JOIN products p ON p.product_id = v.product_id
         WHERE o.order_status = 'Completed'
-            AND CAST(o.created_at AS DATE) BETWEEN p_from_date AND p_to_date
+            AND o.created_at >= p_from_date
+            AND o.created_at < p_to_date + 1
         GROUP BY p.category_id
     )
     SELECT
-        c.category_id,
-        c.category_name,
+        ct.root_id AS category_id,
+        ct.root_name AS category_name,
         COALESCE(SUM(r.revenue), 0) AS total_revenue
-    FROM categories c
-        LEFT JOIN category_tree ct ON ct.root_id = c.category_id
+    FROM category_tree ct
         LEFT JOIN completed_item_revenue r ON r.category_id = ct.sub_id
-    GROUP BY c.category_id, c.category_name
-    ORDER BY total_revenue DESC, c.category_id ASC;
+    GROUP BY ct.root_id, ct.root_name
+    ORDER BY total_revenue DESC, ct.root_id ASC;
 END;
 $$
 LANGUAGE plpgsql
@@ -525,7 +451,7 @@ CREATE OR REPLACE FUNCTION fn_revenue_by_time(
 )
 RETURNS TABLE (
     period DATE,
-    order_count INT,
+    order_count BIGINT,
     total_revenue NUMERIC
 ) AS
 $$
@@ -536,13 +462,14 @@ BEGIN
 
     RETURN QUERY
     SELECT
-        CAST(DATE_TRUNC(p_granularity, v.created_at) AS DATE) AS period,
-        CAST(COUNT(v.order_id) AS INT) AS order_count,
+        DATE(DATE_TRUNC(p_granularity, v.created_at)) AS period,
+        COUNT(v.order_id) AS order_count,
         COALESCE(SUM(v.gross_revenue), 0) AS total_revenue
     FROM v_order_revenue v
-    WHERE CAST(v.created_at AS DATE) BETWEEN p_from_date AND p_to_date
+    WHERE v.created_at >= p_from_date
+        AND v.created_at < p_to_date + 1
         AND (p_shop_id IS NULL OR v.shop_id = p_shop_id)
-    GROUP BY CAST(DATE_TRUNC(p_granularity, v.created_at) AS DATE)
+    GROUP BY DATE(DATE_TRUNC(p_granularity, v.created_at))
     ORDER BY period ASC;
 END;
 $$
@@ -551,7 +478,7 @@ STABLE;
 
 
 -- 8. fn_top_products
--- Top n san pham ban chay nhat (toan san hoac theo 1 shop)
+-- Top n san pham ban chay nhat (toan san hoac theo 1 shop) trong khoang ngay
 CREATE OR REPLACE FUNCTION fn_top_products(
     IN p_top_n INT,
     IN p_from_date DATE,
@@ -562,7 +489,7 @@ RETURNS TABLE (
     product_id INT,
     product_name VARCHAR(200),
     shop_name VARCHAR(150),
-    total_sold INT,
+    total_sold BIGINT,
     total_revenue NUMERIC
 ) AS
 $$
@@ -576,7 +503,7 @@ BEGIN
         p.product_id,
         p.product_name,
         s.shop_name,
-        CAST(SUM(oi.quantity) AS INT) AS total_sold,
+        SUM(oi.quantity) AS total_sold,
         SUM(oi.quantity * oi.unit_price) AS total_revenue
     FROM orders o
         JOIN order_items oi ON oi.order_id = o.order_id
@@ -584,7 +511,8 @@ BEGIN
         JOIN products p ON p.product_id = v.product_id
         JOIN shops s ON s.shop_id = p.shop_id
     WHERE o.order_status = 'Completed'
-        AND CAST(o.created_at AS DATE) BETWEEN p_from_date AND p_to_date
+        AND o.created_at >= p_from_date
+        AND o.created_at < p_to_date + 1
         AND (p_shop_id IS NULL OR p.shop_id = p_shop_id)
     GROUP BY p.product_id, p.product_name, s.shop_name
     ORDER BY total_sold DESC, total_revenue DESC, p.product_id ASC
@@ -603,29 +531,26 @@ CREATE OR REPLACE FUNCTION fn_cancel_rate(
     IN p_shop_id INT DEFAULT NULL
 )
 RETURNS TABLE (
-    total_orders INT,
-    canceled_orders INT,
+    total_orders BIGINT,
+    canceled_orders BIGINT,
     cancel_rate_pct NUMERIC
 ) AS
 $$
 BEGIN
     RETURN QUERY
     SELECT
-        CAST(COUNT(*) AS INT) AS total_orders,
-        CAST(
-            COALESCE(SUM(CASE WHEN o.order_status = 'Canceled' THEN 1 ELSE 0 END), 0)
-            AS INT
-        ) AS canceled_orders,
-        COALESCE(
-            ROUND(
-                100.0 * SUM(CASE WHEN o.order_status = 'Canceled' THEN 1 ELSE 0 END)
-                / NULLIF(COUNT(*), 0),
+        COUNT(*) AS total_orders,
+        COUNT(CASE WHEN o.order_status = 'Canceled' THEN 1 END) AS canceled_orders,
+        CASE
+            WHEN COUNT(*) = 0 THEN 0
+            ELSE ROUND(
+                100.0 * COUNT(CASE WHEN o.order_status = 'Canceled' THEN 1 END) / COUNT(*),
                 2
-            ),
-            0
-        ) AS cancel_rate_pct
+            )
+        END AS cancel_rate_pct
     FROM orders o
-    WHERE CAST(o.created_at AS DATE) BETWEEN p_from_date AND p_to_date
+    WHERE o.created_at >= p_from_date
+        AND o.created_at < p_to_date + 1
         AND (p_shop_id IS NULL OR o.shop_id = p_shop_id);
 END;
 $$

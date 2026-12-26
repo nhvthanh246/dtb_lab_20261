@@ -191,15 +191,9 @@ DECLARE
     v_order_id INT;
     v_voucher_id INT;
 BEGIN
-    -- Kiem tra tham so dau vao
+    -- Gan mac dinh phi van chuyen = 0 neu truyen NULL
+    -- (Rang buoc shipping_fee >= 0 va method hop le do CHECK/NOT NULL cua bang tu kiem tra)
     v_shipping_fee := COALESCE(p_shipping_fee, 0);
-    IF (v_shipping_fee < 0) THEN
-        RAISE EXCEPTION 'Phi van chuyen khong duoc am';
-    END IF;
-
-    IF (p_payment_method IS NULL OR TRIM(p_payment_method) = '') THEN
-        RAISE EXCEPTION 'Phai cung cap phuong thuc thanh toan';
-    END IF;
 
     -- Kiem tra tai khoan, lay va khoa gio hang (1-1).
     -- Bam dat hang 2 lan: lan sau phai cho lan truoc xong, luc do gio da trong.
@@ -254,9 +248,9 @@ BEGIN
         END IF;
     END IF;
 
-    -- Buoc 1: Tao don hang (dung DEFAULT cua bang cho voucher_id, shipment_id, order_status, created_at, discount_amount)
-    INSERT INTO orders (shop_id, customer_id, shipping_address, shipping_fee, total_amount)
-    VALUES (p_shop_id, p_customer_id, v_shipping_address, v_shipping_fee, v_shipping_fee)
+    -- Buoc 1: Tao don hang (DEFAULT bang + trg_order_apply_voucher tu gan discount_amount = 0, total_amount = shipping_fee)
+    INSERT INTO orders (shop_id, customer_id, shipping_address, shipping_fee)
+    VALUES (p_shop_id, p_customer_id, v_shipping_address, v_shipping_fee)
     RETURNING order_id INTO v_order_id;
 
     -- Buoc 2: Chep cac mat hang cua shop vao order_items theo thu tu variant_id

@@ -146,8 +146,6 @@ END;
 $$
 LANGUAGE plpgsql;
 
--- Xóa cả trigger cũ trên products (nếu đã từng chạy trigger1.sql)
-DROP TRIGGER IF EXISTS trg_product_require_variant ON products;
 DROP TRIGGER IF EXISTS trg_product_require_variant ON variants;
 CREATE TRIGGER trg_product_require_variant
 AFTER DELETE ON variants
@@ -477,23 +475,20 @@ BEGIN
         RAISE EXCEPTION 'Thanh toán đã %, không đổi trạng thái được nữa', OLD.status;
     END IF;
 
-    -- Ghi nhận thất bại thì cho phép (kể cả khi đơn vừa bị hủy)
-    IF (NEW.status = 'failed') THEN
-        RETURN NEW;
-    END IF;
+    -- Ghi nhận thành công (giá trị status sai enum sẽ do CHECK chk_payments_status tự bắt)
+    IF (NEW.status = 'success') THEN
+        IF (v_order.order_status IN ('Canceled', 'Failed')) THEN
+            RAISE EXCEPTION 'Đơn % đã %, không thể ghi nhận thanh toán thành công', NEW.order_id, v_order.order_status;
+        END IF;
 
-    -- Ghi nhận thành công
-    IF (v_order.order_status IN ('Canceled', 'Failed')) THEN
-        RAISE EXCEPTION 'Đơn % đã %, không thể ghi nhận thanh toán thành công', NEW.order_id, v_order.order_status;
-    END IF;
-
-    IF EXISTS (
-        SELECT 1
-        FROM payments
-        WHERE order_id = NEW.order_id
-            AND status = 'success'
-    ) THEN
-        RAISE EXCEPTION 'Đơn % đã được thanh toán thành công', NEW.order_id;
+        IF EXISTS (
+            SELECT 1
+            FROM payments
+            WHERE order_id = NEW.order_id
+                AND status = 'success'
+        ) THEN
+            RAISE EXCEPTION 'Đơn % đã được thanh toán thành công', NEW.order_id;
+        END IF;
     END IF;
 
     RETURN NEW;

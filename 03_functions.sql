@@ -1,7 +1,7 @@
 -- ============================================================================
--- PHAN 1: CAC FUNCTION NGHIEP VU (PHIEN BAN CHINH SUA V1)
--- Giu nguyen quan he 1-1 Accounts - Carts; loai bo FOR UPDATE, NOT FOUND,
--- CAST thua, NULLIF va cac doan truy van/kiem tra lap lai; dung UNION cho CTE de quy.
+-- PHAN 1: CAC FUNCTION NGHIEP VU (DA RA SOAT & HOAN THIEN)
+-- Giu nguyen quan he 1-1 Accounts - Carts; dung UNION cho CTE de quy.
+-- FOR UPDATE dung o fn_add_to_cart va fn_place_order de khoa gio hang dong bo.
 -- ============================================================================
 
 -- 1. fn_search_products
@@ -61,14 +61,21 @@ BEGIN
         v.sold_count
     FROM v_product_listing v
     WHERE (p_category_id IS NULL OR v.category_id IN (SELECT sc.category_id FROM sub_categories sc))
-        AND (p_keyword IS NULL OR LOWER(v.product_name) LIKE LOWER('%' || p_keyword || '%'))
+        AND (
+            p_keyword IS NULL
+            OR TRIM(p_keyword) = ''
+            OR POSITION(LOWER(TRIM(p_keyword)) IN LOWER(v.product_name)) > 0
+        )
         AND (p_min_rating IS NULL OR v.avg_rating >= p_min_rating)
-        AND EXISTS (
-            SELECT 1
-            FROM variants var
-            WHERE var.product_id = v.product_id
-                AND (p_min_price IS NULL OR var.unit_price >= p_min_price)
-                AND (p_max_price IS NULL OR var.unit_price <= p_max_price)
+        AND (
+            (p_min_price IS NULL AND p_max_price IS NULL)
+            OR EXISTS (
+                SELECT 1
+                FROM variants var
+                WHERE var.product_id = v.product_id
+                    AND (p_min_price IS NULL OR var.unit_price >= p_min_price)
+                    AND (p_max_price IS NULL OR var.unit_price <= p_max_price)
+            )
         )
     ORDER BY v.sold_count DESC, v.product_id ASC;
 END;
@@ -101,12 +108,14 @@ BEGIN
         RAISE EXCEPTION 'So luong them vao gio phai lon hon 0';
     END IF;
 
-    -- Kiem tra tai khoan va lay gio hang duy nhat (1-1) trong 1 truy van
+    -- Kiem tra tai khoan, lay va khoa gio hang duy nhat (1-1) de chong bam dup
+    -- va dong bo voi fn_place_order
     SELECT a.status, c.cart_id
     INTO v_acc_status, v_cart_id
     FROM accounts a
         JOIN carts c ON c.customer_id = a.account_id
-    WHERE a.account_id = p_customer_id;
+    WHERE a.account_id = p_customer_id
+    FOR UPDATE OF c;
 
     IF (v_cart_id IS NULL) THEN
         RAISE EXCEPTION 'Khong tim thay tai khoan hoac gio hang cua khach hang %', p_customer_id;
@@ -181,20 +190,25 @@ DECLARE
     v_shipping_fee NUMERIC(12, 2);
     v_order_id INT;
     v_voucher_id INT;
-    v_total_amount NUMERIC(12, 2);
 BEGIN
-    -- Gan ro gia tri phi van chuyen va kiem tra >= 0
+    -- Kiem tra tham so dau vao
     v_shipping_fee := COALESCE(p_shipping_fee, 0);
     IF (v_shipping_fee < 0) THEN
         RAISE EXCEPTION 'Phi van chuyen khong duoc am';
     END IF;
 
-    -- Kiem tra tai khoan va lay gio hang duy nhat (1-1) trong 1 truy van
+    IF (p_payment_method IS NULL OR TRIM(p_payment_method) = '') THEN
+        RAISE EXCEPTION 'Phai cung cap phuong thuc thanh toan';
+    END IF;
+
+    -- Kiem tra tai khoan, lay va khoa gio hang (1-1).
+    -- Bam dat hang 2 lan: lan sau phai cho lan truoc xong, luc do gio da trong.
     SELECT a.status, c.cart_id
     INTO v_acc_status, v_cart_id
     FROM accounts a
         JOIN carts c ON c.customer_id = a.account_id
-    WHERE a.account_id = p_customer_id;
+    WHERE a.account_id = p_customer_id
+    FOR UPDATE OF c;
 
     IF (v_cart_id IS NULL) THEN
         RAISE EXCEPTION 'Khong tim thay tai khoan hoac gio hang cua khach hang %', p_customer_id;
@@ -204,7 +218,7 @@ BEGIN
         RAISE EXCEPTION 'Tai khoan khach hang dang bi khoa, khong the dat hang';
     END IF;
 
-    -- Kiem tra gio hang co it nhat 1 mon thuoc p_shop_id
+    -- Kiem tra gio hang co mat hang thuoc p_shop_id truoc khi tao don
     IF NOT EXISTS (
         SELECT 1
         FROM cart_items ci
@@ -217,7 +231,7 @@ BEGIN
     END IF;
 
     -- Xac dinh va kiem tra dia chi giao hang thuoc khach hang
-    IF (p_shipping_address IS NULL) THEN
+    IF (p_shipping_address IS NULL OR TRIM(p_shipping_address) = '') THEN
         SELECT ad.address_name
         INTO v_shipping_address
         FROM addresses ad
@@ -228,16 +242,16 @@ BEGIN
             RAISE EXCEPTION 'Khach hang chua co dia chi giao hang mac dinh';
         END IF;
     ELSE
+        v_shipping_address := TRIM(p_shipping_address);
+
         IF NOT EXISTS (
             SELECT 1
             FROM addresses ad
             WHERE ad.account_id = p_customer_id
-                AND ad.address_name = p_shipping_address
+                AND ad.address_name = v_shipping_address
         ) THEN
             RAISE EXCEPTION 'Dia chi giao hang khong thuoc tai khoan khach hang';
         END IF;
-
-        v_shipping_address := p_shipping_address;
     END IF;
 
     -- Buoc 1: Tao don hang (dung DEFAULT cua bang cho voucher_id, shipment_id, order_status, created_at, discount_amount)
@@ -245,7 +259,8 @@ BEGIN
     VALUES (p_shop_id, p_customer_id, v_shipping_address, v_shipping_fee, v_shipping_fee)
     RETURNING order_id INTO v_order_id;
 
-    -- Buoc 2: Chep cac mat hang cua shop vao order_items
+    -- Buoc 2: Chep cac mat hang cua shop vao order_items theo thu tu variant_id
+    -- (khoa cung thu tu trong trigger 4 de tranh deadlock khi nhieu khach dat dong thoi)
     INSERT INTO order_items (order_id, variant_id, quantity, unit_price)
     SELECT
         v_order_id,
@@ -256,14 +271,15 @@ BEGIN
         JOIN variants v ON ci.variant_id = v.variant_id
         JOIN products p ON v.product_id = p.product_id
     WHERE ci.cart_id = v_cart_id
-        AND p.shop_id = p_shop_id;
+        AND p.shop_id = p_shop_id
+    ORDER BY ci.variant_id;
 
     -- Buoc 3: Ap dung voucher (neu co) sau khi da co order_items
     IF (p_voucher_code IS NOT NULL AND TRIM(p_voucher_code) <> '') THEN
         SELECT vc.voucher_id
         INTO v_voucher_id
         FROM vouchers vc
-        WHERE vc.code = p_voucher_code;
+        WHERE vc.code = TRIM(p_voucher_code);
 
         IF (v_voucher_id IS NULL) THEN
             RAISE EXCEPTION 'Khong tim thay ma voucher %', p_voucher_code;
@@ -274,14 +290,9 @@ BEGIN
         WHERE order_id = v_order_id;
     END IF;
 
-    -- Buoc 4: Tao ban ghi thanh toan ban dau (DEFAULT status = 'pending', created_at = CURRENT_TIMESTAMP)
-    SELECT o.total_amount
-    INTO v_total_amount
-    FROM orders o
-    WHERE o.order_id = v_order_id;
-
-    INSERT INTO payments (order_id, method, amount)
-    VALUES (v_order_id, p_payment_method, v_total_amount);
+    -- Buoc 4: Tao thanh toan ban dau (trg_payment_validate tu dien amount = total_amount cua don)
+    INSERT INTO payments (order_id, method)
+    VALUES (v_order_id, TRIM(p_payment_method));
 
     -- Buoc 5: Xoa chi cac mat hang vua dat khoi cart_items (khong xoa carts)
     DELETE FROM cart_items
@@ -333,7 +344,8 @@ BEGIN
         RAISE EXCEPTION 'Khong tim thay mat hang % trong don hang %', p_variant_id, p_order_id;
     END IF;
 
-    IF (v_owner_id <> p_customer_id) THEN
+    -- Dung IS DISTINCT FROM de chan ca truong hop p_customer_id IS NULL
+    IF (v_owner_id IS DISTINCT FROM p_customer_id) THEN
         RAISE EXCEPTION 'Don hang % khong thuoc ve khach hang %', p_order_id, p_customer_id;
     END IF;
 
@@ -345,10 +357,10 @@ BEGIN
             AND variant_id = p_variant_id;
     END IF;
 
-    -- Them binh luan (neu co)
+    -- Them binh luan (neu co; dung CLOCK_TIMESTAMP de tranh trung PK khi goi 2 lan trong 1 transaction)
     IF (v_has_comment) THEN
-        INSERT INTO reviews (order_id, variant_id, comment)
-        VALUES (p_order_id, p_variant_id, p_comment);
+        INSERT INTO reviews (order_id, variant_id, created_at, comment)
+        VALUES (p_order_id, p_variant_id, CLOCK_TIMESTAMP(), TRIM(p_comment));
     END IF;
 END;
 $$
@@ -374,6 +386,14 @@ RETURNS TABLE (
 ) AS
 $$
 BEGIN
+    IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
+        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+    END IF;
+
+    IF (p_from_date > p_to_date) THEN
+        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+    END IF;
+
     RETURN QUERY
     SELECT
         s.shop_id,
@@ -405,6 +425,14 @@ RETURNS TABLE (
 ) AS
 $$
 BEGIN
+    IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
+        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+    END IF;
+
+    IF (p_from_date > p_to_date) THEN
+        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+    END IF;
+
     RETURN QUERY
     WITH RECURSIVE category_tree AS (
         SELECT c.category_id AS root_id, c.category_name AS root_name, c.category_id AS sub_id
@@ -456,7 +484,15 @@ RETURNS TABLE (
 ) AS
 $$
 BEGIN
-    IF (p_granularity NOT IN ('day', 'month')) THEN
+    IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
+        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+    END IF;
+
+    IF (p_from_date > p_to_date) THEN
+        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+    END IF;
+
+    IF (p_granularity IS NULL OR p_granularity NOT IN ('day', 'month')) THEN
         RAISE EXCEPTION 'p_granularity chi chap nhan day hoac month';
     END IF;
 
@@ -498,6 +534,14 @@ BEGIN
         RAISE EXCEPTION 'p_top_n phai lon hon 0';
     END IF;
 
+    IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
+        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+    END IF;
+
+    IF (p_from_date > p_to_date) THEN
+        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+    END IF;
+
     RETURN QUERY
     SELECT
         p.product_id,
@@ -513,7 +557,7 @@ BEGIN
     WHERE o.order_status = 'Completed'
         AND o.created_at >= p_from_date
         AND o.created_at < p_to_date + 1
-        AND (p_shop_id IS NULL OR p.shop_id = p_shop_id)
+        AND (p_shop_id IS NULL OR o.shop_id = p_shop_id)
     GROUP BY p.product_id, p.product_name, s.shop_name
     ORDER BY total_sold DESC, total_revenue DESC, p.product_id ASC
     LIMIT p_top_n;
@@ -537,6 +581,14 @@ RETURNS TABLE (
 ) AS
 $$
 BEGIN
+    IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
+        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+    END IF;
+
+    IF (p_from_date > p_to_date) THEN
+        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+    END IF;
+
     RETURN QUERY
     SELECT
         COUNT(*) AS total_orders,

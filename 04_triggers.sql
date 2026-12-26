@@ -1,17 +1,28 @@
--- ============================================================================
--- CAC TRIGGER (PHIEN BAN CHINH SUA V1 - 11 TRIGGER CHUAN)
--- Khop 100% voi 01_schema.sql (14 bang) va triggerviewfunction_chinh_sua_v1.md.
--- Khong dung pg_trigger_depth(), DEFERRABLE INITIALLY DEFERRED, FOR UPDATE,
--- NOT FOUND, %ROWTYPE hay vong LOOP thua.
--- ============================================================================
+-- =====================================================================
+-- 11 TRIGGER - BẢN RÀ SOÁT & HOÀN THIỆN
+-- Chạy sau 01_schema.sql. Chạy lại nhiều lần được.
+--
+-- Nguyên tắc:
+--   - BEFORE: kiểm tra hoặc sửa dòng sắp ghi (NEW).
+--   - AFTER : cập nhật bảng khác sau khi dòng đã ghi xong.
+--   - FOR UPDATE dùng ở các chỗ "đọc -> kiểm tra -> ghi" có thể chạy
+--     đồng thời: tồn kho (4, 10), lượt voucher (6), thanh toán (7).
+--   - pg_trigger_depth() chỉ dùng ở trigger 2, vì trigger này tự UPDATE
+--     tắt cờ mặc định cũ trên chính bảng addresses.
+-- =====================================================================
+
+SET client_encoding = 'UTF8';
 
 
--- ============================================================================
--- GIAI DOAN 1: TAI KHOAN, GIO HANG (1-1) & DIA CHI
--- ============================================================================
+-- =====================================================================
+-- TÀI KHOẢN, ĐỊA CHỈ
+-- =====================================================================
 
+-- ---------------------------------------------------------------------
 -- 1. trg_account_create_cart
--- Tu dong tao dung 1 gio hang ngay khi dang ky tai khoan moi (quan he 1-1)
+-- Tài khoản mới có ngay 1 giỏ hàng (quan hệ 1-1).
+-- (UNIQUE(customer_id) trên carts chặn giỏ thứ hai.)
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_account_create_cart()
 RETURNS TRIGGER AS
 $$
@@ -31,42 +42,93 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_trg_account_create_cart();
 
 
+-- ---------------------------------------------------------------------
 -- 2. trg_address_single_default
--- Dam bao tai khoan co luu dia chi thi luon co dung 1 dia chi mac dinh.
--- Doi dia chi mac dinh bang 1 lenh:
---   UPDATE addresses SET is_default = (address_name = 'dia_chi_moi') WHERE account_id = ...;
+-- Tài khoản có thể chưa có địa chỉ (0 địa chỉ); một khi đã có >= 1
+-- địa chỉ thì luôn có đúng 1 địa chỉ mặc định:
+--   - Thêm địa chỉ đầu tiên      : tự thành mặc định.
+--   - Chọn địa chỉ khác mặc định : tự tắt cờ của địa chỉ mặc định cũ.
+--   - Xóa địa chỉ duy nhất       : cho phép (về trạng thái 0 địa chỉ).
+--   - Bỏ cờ / xóa địa chỉ mặc định khi còn địa chỉ khác: báo lỗi,
+--     khách phải chọn địa chỉ mặc định mới trước.
+-- Cách đổi mặc định (chỉ cập nhật đúng địa chỉ được chọn):
+--   UPDATE addresses SET is_default = TRUE
+--   WHERE account_id = ... AND address_name = '...';
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_address_single_default()
 RETURNS TRIGGER AS
 $$
 BEGIN
-    IF EXISTS (
-        SELECT account_id
-        FROM addresses
-        GROUP BY account_id
-        HAVING COUNT(CASE WHEN is_default THEN 1 END) <> 1
-    ) THEN
-        RAISE EXCEPTION 'Moi tai khoan co dia chi phai co dung 1 dia chi mac dinh';
+    IF (TG_OP = 'DELETE') THEN
+        -- Chỉ chặn khi xóa địa chỉ mặc định mà tài khoản vẫn còn địa chỉ khác
+        IF (OLD.is_default AND EXISTS (
+            SELECT 1
+            FROM addresses
+            WHERE account_id = OLD.account_id
+                AND address_name <> OLD.address_name
+        )) THEN
+            RAISE EXCEPTION 'Hãy chọn địa chỉ mặc định khác trước khi xóa "%"', OLD.address_name;
+        END IF;
+
+        RETURN OLD;
     END IF;
 
-    RETURN NULL;
+    IF (TG_OP = 'UPDATE') THEN
+        -- Lệnh UPDATE tắt cờ địa chỉ cũ ở cuối trigger sẽ kích hoạt lại chính
+        -- trigger này (lồng cấp 2), nên cho qua để trigger không tự chặn mình.
+        IF (pg_trigger_depth() > 1) THEN
+            RETURN NEW;
+        END IF;
+
+        -- Cờ không đổi: không cần làm gì
+        IF (NEW.is_default = OLD.is_default) THEN
+            RETURN NEW;
+        END IF;
+
+        IF (NOT NEW.is_default) THEN
+            RAISE EXCEPTION 'Không thể bỏ địa chỉ mặc định, hãy chọn địa chỉ khác làm mặc định';
+        END IF;
+    END IF;
+
+    -- Địa chỉ đầu tiên luôn là mặc định (chưa có địa chỉ cũ nên không cần UPDATE)
+    IF (TG_OP = 'INSERT' AND NOT EXISTS (
+        SELECT 1
+        FROM addresses
+        WHERE account_id = NEW.account_id
+    )) THEN
+        NEW.is_default := TRUE;
+    ELSIF (NEW.is_default) THEN
+        -- Địa chỉ này thành mặc định: tự tắt cờ của địa chỉ mặc định cũ
+        UPDATE addresses
+        SET is_default = FALSE
+        WHERE account_id = NEW.account_id
+            AND address_name <> NEW.address_name
+            AND is_default;
+    END IF;
+
+    RETURN NEW;
 END;
 $$
 LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_address_single_default ON addresses;
 CREATE TRIGGER trg_address_single_default
-AFTER INSERT OR UPDATE OF is_default OR DELETE ON addresses
-FOR EACH STATEMENT
+BEFORE INSERT OR UPDATE OF is_default OR DELETE ON addresses
+FOR EACH ROW
 EXECUTE FUNCTION fn_trg_address_single_default();
 
 
--- ============================================================================
--- GIAI DOAN 2: MO GIAN HANG & DANG SAN PHAM
--- ============================================================================
+-- =====================================================================
+-- SẢN PHẨM
+-- =====================================================================
 
+-- ---------------------------------------------------------------------
 -- 3. trg_product_require_variant
--- Ngan xoa bien the cuoi cung cua mot san pham.
--- (Khi tao san pham moi, backend chen products va bien the dau tien trong cung 1 transaction.)
+-- Không cho xóa biến thể cuối cùng của một sản phẩm đang tồn tại.
+-- (Sản phẩm muốn ngừng bán thì đổi products.status sang 'hidden' hoặc
+-- 'discontinued' để giữ lịch sử đơn hàng; khi tạo sản phẩm mới, ứng
+-- dụng thêm products và biến thể đầu tiên trong cùng 1 transaction.)
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_product_require_variant()
 RETURNS TRIGGER AS
 $$
@@ -76,7 +138,7 @@ BEGIN
         FROM variants
         WHERE product_id = OLD.product_id
     ) THEN
-        RAISE EXCEPTION 'Khong the xoa bien the cuoi cung cua san pham %', OLD.product_id;
+        RAISE EXCEPTION 'Sản phẩm % phải còn ít nhất 1 biến thể', OLD.product_id;
     END IF;
 
     RETURN NULL;
@@ -84,6 +146,7 @@ END;
 $$
 LANGUAGE plpgsql;
 
+-- Xóa cả trigger cũ trên products (nếu đã từng chạy trigger1.sql)
 DROP TRIGGER IF EXISTS trg_product_require_variant ON products;
 DROP TRIGGER IF EXISTS trg_product_require_variant ON variants;
 CREATE TRIGGER trg_product_require_variant
@@ -92,78 +155,86 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_trg_product_require_variant();
 
 
--- ============================================================================
--- GIAI DOAN 4: DAT HANG, AP VOUCHER & THANH TOAN
--- ============================================================================
+-- =====================================================================
+-- ĐẶT HÀNG, VOUCHER, THANH TOÁN
+-- Thứ tự chuẩn trong fn_place_order:
+--   tạo đơn -> thêm món (4, 5) -> áp voucher (6) -> tạo thanh toán (7)
+-- Khi đơn còn 'Pending confirmation' và chưa thanh toán:
+--   - Chưa áp voucher: được thêm, sửa số lượng, xóa món (4, 5, 10).
+--   - Đã áp voucher  : được đổi hoặc gỡ voucher (6); muốn sửa món thì gỡ voucher trước.
+-- Sau khi đã tạo thanh toán hoặc chuyển trạng thái: khóa chặt món & voucher.
+-- =====================================================================
 
+-- ---------------------------------------------------------------------
 -- 4. trg_order_item_before_insert
--- Kiem tra don cho xac nhan & chua thanh toan, kiem tra shop/trang thai/ton kho,
--- tru ton kho, chot snapshot unit_price va ep rating = NULL
+-- Kiểm tra điều kiện thêm món, trừ tồn kho và chốt đơn giá tại lúc đặt.
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_order_item_before_insert()
 RETURNS TRIGGER AS
 $$
 DECLARE
-    v_order_status VARCHAR(30);
-    v_order_shop_id INT;
-    v_price NUMERIC(12, 2);
-    v_stock INT;
-    v_product_shop_id INT;
-    v_product_status VARCHAR(20);
-    v_shop_status VARCHAR(20);
+    v_order orders%ROWTYPE;
+    v_item RECORD;
 BEGIN
-    -- Kiem tra don hang
-    SELECT o.order_status, o.shop_id
-    INTO v_order_status, v_order_shop_id
-    FROM orders o
-    WHERE o.order_id = NEW.order_id;
+    -- Bước 1: đơn phải đang chờ xác nhận, chưa áp voucher và chưa tạo thanh toán
+    SELECT *
+    INTO v_order
+    FROM orders
+    WHERE order_id = NEW.order_id;
 
-    IF (v_order_status IS NULL) THEN
-        RAISE EXCEPTION 'Don hang % khong ton tai', NEW.order_id;
+    -- Đơn không tồn tại: nhường khóa ngoại fk_order_items_order tự báo lỗi
+    IF NOT FOUND THEN
+        RETURN NEW;
     END IF;
 
-    IF (v_order_status <> 'Pending confirmation') THEN
-        RAISE EXCEPTION 'Chi them duoc mat hang khi don % dang cho xac nhan', NEW.order_id;
+    IF (v_order.order_status <> 'Pending confirmation') THEN
+        RAISE EXCEPTION 'Chỉ thêm được món khi đơn % đang chờ xác nhận', NEW.order_id;
     END IF;
 
-    IF EXISTS (
-        SELECT 1
-        FROM payments p
-        WHERE p.order_id = NEW.order_id
-    ) THEN
-        RAISE EXCEPTION 'Don % da tao thanh toan, khong the them mat hang', NEW.order_id;
+    IF (v_order.voucher_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'Đơn % đã áp voucher, hãy gỡ voucher trước khi thêm món', NEW.order_id;
     END IF;
 
-    -- Kiem tra bien the, san pham, shop va ton kho
-    SELECT v.unit_price, v.stock_quantity, p.shop_id, p.status, s.status
-    INTO v_price, v_stock, v_product_shop_id, v_product_status, v_shop_status
+    IF EXISTS (SELECT 1 FROM payments WHERE order_id = NEW.order_id) THEN
+        RAISE EXCEPTION 'Đơn % đã tạo thanh toán, không thêm món được nữa', NEW.order_id;
+    END IF;
+
+    -- Bước 2: đọc và khóa dòng biến thể (chỉ khóa variants).
+    -- Người mua sau phải chờ người trước xong rồi mới đọc được tồn kho mới.
+    SELECT v.unit_price, v.stock_quantity, p.shop_id,
+           p.status AS product_status, s.status AS shop_status
+    INTO v_item
     FROM variants v
         JOIN products p ON p.product_id = v.product_id
         JOIN shops s ON s.shop_id = p.shop_id
-    WHERE v.variant_id = NEW.variant_id;
+    WHERE v.variant_id = NEW.variant_id
+    FOR UPDATE OF v;
 
-    IF (v_stock IS NULL) THEN
-        RAISE EXCEPTION 'Bien the % khong ton tai', NEW.variant_id;
+    -- Biến thể không tồn tại: nhường khóa ngoại fk_order_items_variant tự báo lỗi
+    IF NOT FOUND THEN
+        RETURN NEW;
     END IF;
 
-    IF (v_product_shop_id <> v_order_shop_id) THEN
-        RAISE EXCEPTION 'Bien the % khong thuoc shop cua don %', NEW.variant_id, NEW.order_id;
+    IF (v_item.shop_id <> v_order.shop_id) THEN
+        RAISE EXCEPTION 'Biến thể % không thuộc shop của đơn %', NEW.variant_id, NEW.order_id;
     END IF;
 
-    IF (v_product_status <> 'active' OR v_shop_status <> 'active') THEN
-        RAISE EXCEPTION 'Bien the % hien khong duoc mo ban', NEW.variant_id;
+    IF (v_item.product_status <> 'active' OR v_item.shop_status <> 'active') THEN
+        RAISE EXCEPTION 'Biến thể % hiện không được bán', NEW.variant_id;
     END IF;
 
-    IF (v_stock < NEW.quantity) THEN
-        RAISE EXCEPTION 'Bien the % khong du ton kho (con %, can %)', NEW.variant_id, v_stock, NEW.quantity;
+    IF (v_item.stock_quantity < NEW.quantity) THEN
+        RAISE EXCEPTION 'Biến thể % không đủ hàng (còn %, cần %)',
+            NEW.variant_id, v_item.stock_quantity, NEW.quantity;
     END IF;
 
-    -- Tru ton kho (CHECK stock_quantity >= 0 bao ve khong am kho)
+    -- Bước 3: trừ tồn kho
     UPDATE variants
     SET stock_quantity = stock_quantity - NEW.quantity
     WHERE variant_id = NEW.variant_id;
 
-    -- Chot gia tai thoi diem dat va chua cham sao
-    NEW.unit_price := v_price;
+    -- Bước 4: lưu giá hiện tại (bỏ qua giá client gửi), chưa có sao
+    NEW.unit_price := v_item.unit_price;
     NEW.rating := NULL;
 
     RETURN NEW;
@@ -178,22 +249,32 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_trg_order_item_before_insert();
 
 
+-- ---------------------------------------------------------------------
 -- 5. trg_order_item_recalc_total
--- Cap nhat orders.total_amount sau khi them mat hang vao don
+-- Tự động tính lại tổng tiền khi thêm, sửa số lượng hoặc xóa món:
+--   total_amount = tổng(số lượng x đơn giá) + phí vận chuyển - giảm giá, >= 0.
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_order_item_recalc_total()
 RETURNS TRIGGER AS
 $$
 DECLARE
+    v_order_id INT;
     v_items_total NUMERIC(12, 2);
 BEGIN
-    SELECT COALESCE(SUM(oi.quantity * oi.unit_price), 0)
+    IF (TG_OP = 'DELETE') THEN
+        v_order_id := OLD.order_id;
+    ELSE
+        v_order_id := NEW.order_id;
+    END IF;
+
+    SELECT COALESCE(SUM(quantity * unit_price), 0)
     INTO v_items_total
-    FROM order_items oi
-    WHERE oi.order_id = NEW.order_id;
+    FROM order_items
+    WHERE order_id = v_order_id;
 
     UPDATE orders
     SET total_amount = GREATEST(0, v_items_total + shipping_fee - discount_amount)
-    WHERE order_id = NEW.order_id;
+    WHERE order_id = v_order_id;
 
     RETURN NULL;
 END;
@@ -202,109 +283,108 @@ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_order_item_recalc_total ON order_items;
 CREATE TRIGGER trg_order_item_recalc_total
-AFTER INSERT ON order_items
+AFTER INSERT OR UPDATE OF quantity OR DELETE ON order_items
 FOR EACH ROW
 EXECUTE FUNCTION fn_trg_order_item_recalc_total();
 
 
+-- ---------------------------------------------------------------------
 -- 6. trg_order_apply_voucher
--- Kiem tra & ap voucher giam phang (flat value), cam doi/go voucher da ap,
--- chong cong trung used_count va cam ap sau khi da tao thanh toan
+-- Kiểm tra voucher, ghi nhận/hoàn lượt dùng, tính tiền giảm và tổng tiền.
+-- Mỗi đơn tối đa 1 voucher. Khi đơn còn 'Pending confirmation' và chưa
+-- tạo thanh toán thì được áp, đổi hoặc gỡ voucher; đã thanh toán thì khóa.
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_order_apply_voucher()
 RETURNS TRIGGER AS
 $$
 DECLARE
+    v_voucher vouchers%ROWTYPE;
     v_items_total NUMERIC(12, 2);
-    v_code VARCHAR(50);
-    v_shop_id INT;
-    v_start_time TIMESTAMP;
-    v_end_time TIMESTAMP;
-    v_min_order NUMERIC(12, 2);
-    v_usage_limit INT;
-    v_used_count INT;
-    v_discount_value NUMERIC(12, 2);
 BEGIN
-    -- Phai tao don va them order_items truoc khi ap voucher
+    -- Đơn mới tạo chưa có món nên chưa thể áp voucher; luôn chốt discount_amount = 0
     IF (TG_OP = 'INSERT') THEN
         IF (NEW.voucher_id IS NOT NULL) THEN
-            RAISE EXCEPTION 'Phai them mat hang vao don truoc khi ap voucher';
+            RAISE EXCEPTION 'Phải thêm món vào đơn trước khi áp voucher';
         END IF;
 
+        NEW.discount_amount := 0;
+        NEW.total_amount := NEW.shipping_fee;
         RETURN NEW;
     END IF;
 
-    -- Don da ap voucher: giu nguyen ma cu thi bo qua, doi hoac go thi bao loi
-    IF (OLD.voucher_id IS NOT NULL) THEN
-        IF (NEW.voucher_id = OLD.voucher_id) THEN
-            RETURN NEW;
-        END IF;
-
-        RAISE EXCEPTION 'Don % da ap voucher, khong duoc doi hoac go', OLD.order_id;
-    END IF;
-
-    -- Khong ap voucher
-    IF (NEW.voucher_id IS NULL) THEN
+    -- Voucher không đổi: không làm gì (tránh cộng lượt dùng lần nữa)
+    IF (NEW.voucher_id IS NOT DISTINCT FROM OLD.voucher_id) THEN
         RETURN NEW;
     END IF;
 
-    -- Kiem tra trang thai don va chua tao thanh toan
-    IF (NEW.order_status <> 'Pending confirmation') THEN
-        RAISE EXCEPTION 'Chi ap voucher khi don dang cho xac nhan';
+    -- Bước 1: chỉ thay đổi voucher khi đơn đang chờ xác nhận và chưa tạo thanh toán
+    IF (OLD.order_status <> 'Pending confirmation' OR NEW.order_status <> 'Pending confirmation') THEN
+        RAISE EXCEPTION 'Chỉ được thay đổi voucher khi đơn đang chờ xác nhận';
     END IF;
 
-    IF EXISTS (
-        SELECT 1
-        FROM payments p
-        WHERE p.order_id = NEW.order_id
-    ) THEN
-        RAISE EXCEPTION 'Don % da tao thanh toan, khong the ap voucher', NEW.order_id;
+    IF EXISTS (SELECT 1 FROM payments WHERE order_id = NEW.order_id) THEN
+        RAISE EXCEPTION 'Đơn % đã tạo thanh toán, không thể thay đổi voucher', NEW.order_id;
     END IF;
 
-    -- Tinh tong tien hang
-    SELECT COALESCE(SUM(oi.quantity * oi.unit_price), 0)
+    SELECT COALESCE(SUM(quantity * unit_price), 0)
     INTO v_items_total
-    FROM order_items oi
-    WHERE oi.order_id = NEW.order_id;
+    FROM order_items
+    WHERE order_id = NEW.order_id;
 
+    -- Gỡ voucher (từ có voucher -> NULL): hoàn 1 lượt cho voucher cũ
+    IF (NEW.voucher_id IS NULL) THEN
+        UPDATE vouchers
+        SET used_count = used_count - 1
+        WHERE voucher_id = OLD.voucher_id;
+
+        NEW.discount_amount := 0;
+        NEW.total_amount := v_items_total + NEW.shipping_fee;
+        RETURN NEW;
+    END IF;
+
+    -- Áp mới hoặc đổi sang voucher khác
     IF (v_items_total <= 0) THEN
-        RAISE EXCEPTION 'Don chua co mat hang, khong the ap voucher';
+        RAISE EXCEPTION 'Phải thêm món vào đơn trước khi áp voucher';
     END IF;
 
-    -- Kiem tra dieu kien voucher
-    SELECT vc.code, vc.shop_id, vc.start_time, vc.end_time,
-           vc.minimum_order_value, vc.usage_limit, vc.used_count, vc.discount_value
-    INTO v_code, v_shop_id, v_start_time, v_end_time,
-         v_min_order, v_usage_limit, v_used_count, v_discount_value
-    FROM vouchers vc
-    WHERE vc.voucher_id = NEW.voucher_id;
+    -- Bước 2: đọc và khóa voucher mới, để 2 đơn không cùng dùng lượt cuối
+    SELECT *
+    INTO v_voucher
+    FROM vouchers
+    WHERE voucher_id = NEW.voucher_id
+    FOR UPDATE;
 
-    IF (v_code IS NULL) THEN
-        RAISE EXCEPTION 'Voucher % khong ton tai', NEW.voucher_id;
+    IF (CURRENT_TIMESTAMP NOT BETWEEN v_voucher.start_time AND v_voucher.end_time) THEN
+        RAISE EXCEPTION 'Voucher % không trong thời gian hiệu lực', v_voucher.code;
     END IF;
 
-    IF (CURRENT_TIMESTAMP < v_start_time OR CURRENT_TIMESTAMP > v_end_time) THEN
-        RAISE EXCEPTION 'Voucher % khong trong thoi gian hieu luc', v_code;
+    -- shop_id NULL là voucher toàn sàn, dùng được cho mọi shop
+    IF (v_voucher.shop_id IS NOT NULL AND v_voucher.shop_id <> NEW.shop_id) THEN
+        RAISE EXCEPTION 'Voucher % không áp dụng cho shop này', v_voucher.code;
     END IF;
 
-    IF (v_shop_id IS NOT NULL AND v_shop_id <> NEW.shop_id) THEN
-        RAISE EXCEPTION 'Voucher % khong ap dung cho shop nay', v_code;
+    IF (v_voucher.used_count >= v_voucher.usage_limit) THEN
+        RAISE EXCEPTION 'Voucher % đã hết lượt sử dụng', v_voucher.code;
     END IF;
 
-    IF (v_used_count >= v_usage_limit) THEN
-        RAISE EXCEPTION 'Voucher % da het luot su dung', v_code;
+    IF (v_items_total < v_voucher.minimum_order_value) THEN
+        RAISE EXCEPTION 'Đơn chưa đạt giá trị tối thiểu % để dùng voucher %',
+            v_voucher.minimum_order_value, v_voucher.code;
     END IF;
 
-    IF (v_items_total < v_min_order) THEN
-        RAISE EXCEPTION 'Don chua dat gia tri toi thieu (%) de dung voucher %', v_min_order, v_code;
-    END IF;
-
-    -- Ghi nhan luot dung va tinh tien giam / tong tien don
+    -- Bước 3: ghi nhận lượt dùng voucher mới, hoàn lượt voucher cũ (nếu đổi voucher)
     UPDATE vouchers
     SET used_count = used_count + 1
     WHERE voucher_id = NEW.voucher_id;
 
-    NEW.discount_amount := LEAST(v_discount_value, v_items_total);
-    NEW.total_amount := GREATEST(0, v_items_total + NEW.shipping_fee - NEW.discount_amount);
+    IF (OLD.voucher_id IS NOT NULL) THEN
+        UPDATE vouchers
+        SET used_count = used_count - 1
+        WHERE voucher_id = OLD.voucher_id;
+    END IF;
+
+    NEW.discount_amount := LEAST(v_voucher.discount_value, v_items_total);
+    NEW.total_amount := v_items_total + NEW.shipping_fee - NEW.discount_amount;
 
     RETURN NEW;
 END;
@@ -318,70 +398,102 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_trg_order_apply_voucher();
 
 
+-- ---------------------------------------------------------------------
 -- 7. trg_payment_validate
--- Bat buoc thanh toan moi o trang thai pending, chot amount = orders.total_amount,
--- chan qua 1 giao dich success cho cung 1 don va khoa luong trang thai 1 chieu
+-- Một đơn có thể thử thanh toán nhiều lần (lần cũ failed mới tạo lần mới),
+-- tối đa 1 lần thành công và tại một thời điểm chỉ có 1 giao dịch pending.
+-- Trạng thái chỉ đi 1 chiều: pending -> success hoặc failed.
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_payment_validate()
 RETURNS TRIGGER AS
 $$
 DECLARE
-    v_order_status VARCHAR(30);
-    v_total_amount NUMERIC(12, 2);
+    v_order orders%ROWTYPE;
 BEGIN
-    SELECT o.order_status, o.total_amount
-    INTO v_order_status, v_total_amount
-    FROM orders o
-    WHERE o.order_id = NEW.order_id;
+    -- Khóa đơn hàng: 2 thanh toán của cùng 1 đơn phải xử lý lần lượt,
+    -- và đơn không thể bị hủy trong lúc đang ghi nhận thanh toán
+    SELECT *
+    INTO v_order
+    FROM orders
+    WHERE order_id = NEW.order_id
+    FOR UPDATE;
 
-    IF (v_order_status IS NULL) THEN
-        RAISE EXCEPTION 'Don hang % khong ton tai', NEW.order_id;
+    -- Đơn không tồn tại: nhường khóa ngoại fk_payments_order tự báo lỗi
+    IF NOT FOUND THEN
+        RETURN NEW;
     END IF;
 
     IF (TG_OP = 'INSERT') THEN
         IF (NEW.status <> 'pending') THEN
-            RAISE EXCEPTION 'Thanh toan moi phai o trang thai pending';
+            RAISE EXCEPTION 'Thanh toán mới phải ở trạng thái pending';
         END IF;
 
-        IF (v_order_status IN ('Canceled', 'Failed', 'Completed')) THEN
-            RAISE EXCEPTION 'Khong tao thanh toan cho don dang o trang thai %', v_order_status;
+        IF (v_order.order_status IN ('Canceled', 'Failed', 'Completed')) THEN
+            RAISE EXCEPTION 'Đơn % đã %, không thể tạo thanh toán', NEW.order_id, v_order.order_status;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1
+            FROM order_items
+            WHERE order_id = NEW.order_id
+        ) THEN
+            RAISE EXCEPTION 'Đơn % chưa có sản phẩm nào, không thể tạo thanh toán', NEW.order_id;
         END IF;
 
         IF EXISTS (
             SELECT 1
-            FROM payments p
-            WHERE p.order_id = NEW.order_id
-                AND p.status = 'success'
+            FROM payments
+            WHERE order_id = NEW.order_id
+                AND status = 'success'
         ) THEN
-            RAISE EXCEPTION 'Don % da co thanh toan thanh cong', NEW.order_id;
+            RAISE EXCEPTION 'Đơn % đã được thanh toán thành công', NEW.order_id;
         END IF;
 
-        NEW.amount := v_total_amount;
-    ELSE
-        IF (NEW.order_id <> OLD.order_id OR NEW.amount <> OLD.amount OR NEW.method <> OLD.method) THEN
-            RAISE EXCEPTION 'Khong duoc sua don hang, so tien hoac phuong thuc thanh toan';
+        IF EXISTS (
+            SELECT 1
+            FROM payments
+            WHERE order_id = NEW.order_id
+                AND status = 'pending'
+        ) THEN
+            RAISE EXCEPTION 'Đơn % đang có giao dịch thanh toán chờ xử lý', NEW.order_id;
         END IF;
 
-        IF (NEW.status <> OLD.status) THEN
-            IF (OLD.status <> 'pending') THEN
-                RAISE EXCEPTION 'Thanh toan da %, khong the doi trang thai', OLD.status;
-            END IF;
+        -- Số tiền luôn lấy từ đơn hàng (bỏ qua số tiền client gửi)
+        NEW.amount := v_order.total_amount;
+        RETURN NEW;
+    END IF;
 
-            IF (NEW.status = 'success') THEN
-                IF (v_order_status IN ('Canceled', 'Failed')) THEN
-                    RAISE EXCEPTION 'Don da %, khong the ghi nhan thanh toan thanh cong', v_order_status;
-                END IF;
+    -- UPDATE: không được sửa số tiền hoặc phương thức
+    IF (NEW.amount IS DISTINCT FROM OLD.amount
+        OR NEW.method IS DISTINCT FROM OLD.method) THEN
+        RAISE EXCEPTION 'Không được sửa số tiền hoặc phương thức thanh toán';
+    END IF;
 
-                IF EXISTS (
-                    SELECT 1
-                    FROM payments p
-                    WHERE p.order_id = NEW.order_id
-                        AND p.status = 'success'
-                        AND p.payment_id <> NEW.payment_id
-                ) THEN
-                    RAISE EXCEPTION 'Don % da co giao dich thanh toan thanh cong khac', NEW.order_id;
-                END IF;
-            END IF;
-        END IF;
+    IF (NEW.status = OLD.status) THEN
+        RETURN NEW;
+    END IF;
+
+    IF (OLD.status <> 'pending') THEN
+        RAISE EXCEPTION 'Thanh toán đã %, không đổi trạng thái được nữa', OLD.status;
+    END IF;
+
+    -- Ghi nhận thất bại thì cho phép (kể cả khi đơn vừa bị hủy)
+    IF (NEW.status = 'failed') THEN
+        RETURN NEW;
+    END IF;
+
+    -- Ghi nhận thành công
+    IF (v_order.order_status IN ('Canceled', 'Failed')) THEN
+        RAISE EXCEPTION 'Đơn % đã %, không thể ghi nhận thanh toán thành công', NEW.order_id, v_order.order_status;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM payments
+        WHERE order_id = NEW.order_id
+            AND status = 'success'
+    ) THEN
+        RAISE EXCEPTION 'Đơn % đã được thanh toán thành công', NEW.order_id;
     END IF;
 
     RETURN NEW;
@@ -396,41 +508,63 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_trg_payment_validate();
 
 
--- ============================================================================
--- GIAI DOAN 5: XU LY DON HANG, GIAO HANG & HUY DON
--- ============================================================================
+-- =====================================================================
+-- XỬ LÝ ĐƠN, HỦY ĐƠN
+-- =====================================================================
 
+-- ---------------------------------------------------------------------
 -- 8. trg_order_status_transition
--- Cuong che may trang thai don hang, khoa shipment_id khi da giao van chuyen
--- va bat buoc co thanh toan success truoc khi Completed
+-- Chờ xác nhận -> Đã xác nhận -> Đang giao -> Đã giao -> Hoàn thành.
+-- Chỉ hủy được trước khi 'In Transit'; đang giao có thể thành 'Failed'.
+-- (CHECK trên orders đã bắt buộc có shipment_id từ 'In Transit'.)
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_order_status_transition()
 RETURNS TRIGGER AS
 $$
 BEGIN
-    IF (NEW.order_status <> OLD.order_status) THEN
-        IF NOT (
-               (OLD.order_status = 'Pending confirmation' AND NEW.order_status IN ('Confirmed', 'Canceled'))
-            OR (OLD.order_status = 'Confirmed'            AND NEW.order_status IN ('In Transit', 'Canceled'))
-            OR (OLD.order_status = 'In Transit'           AND NEW.order_status IN ('Delivered', 'Failed'))
-            OR (OLD.order_status = 'Delivered'            AND NEW.order_status = 'Completed')
-        ) THEN
-            RAISE EXCEPTION 'Khong the chuyen don % tu % sang %',
-                OLD.order_id, OLD.order_status, NEW.order_status;
+    IF (TG_OP = 'INSERT') THEN
+        IF (NEW.order_status <> 'Pending confirmation') THEN
+            RAISE EXCEPTION 'Đơn mới phải ở trạng thái chờ xác nhận';
         END IF;
 
-        IF (NEW.order_status = 'Completed' AND NOT EXISTS (
-            SELECT 1
-            FROM payments p
-            WHERE p.order_id = NEW.order_id
-                AND p.status = 'success'
-        )) THEN
-            RAISE EXCEPTION 'Don % chua thanh toan thanh cong, chua the hoan thanh', NEW.order_id;
-        END IF;
+        RETURN NEW;
     END IF;
 
-    IF (OLD.order_status IN ('In Transit', 'Delivered', 'Completed', 'Failed')
+    -- Đã bàn giao vận chuyển hoặc đã hủy thì không đổi đơn vị vận chuyển
+    IF (OLD.order_status IN ('In Transit', 'Delivered', 'Completed', 'Failed', 'Canceled')
         AND NEW.shipment_id IS DISTINCT FROM OLD.shipment_id) THEN
-        RAISE EXCEPTION 'Don % da giao van chuyen, khong the doi don vi van chuyen', OLD.order_id;
+        RAISE EXCEPTION 'Đơn % ở trạng thái %, không thể đổi đơn vị vận chuyển', OLD.order_id, OLD.order_status;
+    END IF;
+
+    IF (NEW.order_status = OLD.order_status) THEN
+        RETURN NEW;
+    END IF;
+
+    IF NOT (
+           (OLD.order_status = 'Pending confirmation' AND NEW.order_status IN ('Confirmed', 'Canceled'))
+        OR (OLD.order_status = 'Confirmed'            AND NEW.order_status IN ('In Transit', 'Canceled'))
+        OR (OLD.order_status = 'In Transit'           AND NEW.order_status IN ('Delivered', 'Failed'))
+        OR (OLD.order_status = 'Delivered'            AND NEW.order_status = 'Completed')
+    ) THEN
+        RAISE EXCEPTION 'Không thể chuyển đơn % từ % sang %',
+            OLD.order_id, OLD.order_status, NEW.order_status;
+    END IF;
+
+    IF (NEW.order_status = 'Confirmed' AND NOT EXISTS (
+        SELECT 1
+        FROM order_items
+        WHERE order_id = NEW.order_id
+    )) THEN
+        RAISE EXCEPTION 'Đơn % chưa có sản phẩm nào, không thể xác nhận', NEW.order_id;
+    END IF;
+
+    IF (NEW.order_status = 'Completed' AND NOT EXISTS (
+        SELECT 1
+        FROM payments
+        WHERE order_id = NEW.order_id
+            AND status = 'success'
+    )) THEN
+        RAISE EXCEPTION 'Đơn % chưa thanh toán thành công, chưa thể hoàn thành', NEW.order_id;
     END IF;
 
     RETURN NEW;
@@ -440,14 +574,16 @@ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_order_status_transition ON orders;
 CREATE TRIGGER trg_order_status_transition
-BEFORE UPDATE OF order_status, shipment_id ON orders
+BEFORE INSERT OR UPDATE OF order_status, shipment_id ON orders
 FOR EACH ROW
 EXECUTE FUNCTION fn_trg_order_status_transition();
 
 
+-- ---------------------------------------------------------------------
 -- 9. trg_order_cancel_restore
--- Hoan ton kho khi don Canceled/Failed (bang 1 lenh UPDATE ... FROM)
--- va hoan 1 luot dung voucher khi don Canceled
+--   - Đơn bị hủy hoặc giao thất bại: trả lại tồn kho.
+--   - Đơn bị hủy có voucher: trả lại 1 lượt dùng.
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_order_cancel_restore()
 RETURNS TRIGGER AS
 $$
@@ -460,7 +596,7 @@ BEGIN
 
     IF (NEW.order_status = 'Canceled' AND NEW.voucher_id IS NOT NULL) THEN
         UPDATE vouchers
-        SET used_count = GREATEST(0, used_count - 1)
+        SET used_count = used_count - 1
         WHERE voucher_id = NEW.voucher_id;
     END IF;
 
@@ -478,42 +614,87 @@ WHEN (OLD.order_status <> NEW.order_status
 EXECUTE FUNCTION fn_trg_order_cancel_restore();
 
 
--- ============================================================================
--- GIAI DOAN 6: BAO VE CHI TIET DON & DANH GIA SAU MUA
--- ============================================================================
+-- =====================================================================
+-- CHI TIẾT ĐƠN, ĐÁNH GIÁ
+-- =====================================================================
 
+-- ---------------------------------------------------------------------
 -- 10. trg_order_item_protect_and_rate
--- Cam xoa hoac sua mat hang da dat; chi cho cham rating 1 lan duy nhat khi don Completed
+--   - Khi đơn còn 'Pending confirmation', chưa áp voucher và chưa có
+--     thanh toán: được sửa số lượng hoặc xóa món (tự bù/trả tồn kho).
+--   - Khi đơn đã chốt (có voucher, có thanh toán hoặc đã rời chờ xác nhận):
+--     cấm sửa/xóa món; chỉ được chấm sao 1 lần duy nhất sau khi Completed.
+--   - Luôn cấm sửa đơn hàng, biến thể hoặc đơn giá đã chốt lúc đặt.
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_order_item_protect_and_rate()
 RETURNS TRIGGER AS
 $$
 DECLARE
-    v_order_status VARCHAR(30);
+    v_order orders%ROWTYPE;
+    v_stock INT;
+    v_diff INT;
 BEGIN
+    SELECT *
+    INTO v_order
+    FROM orders
+    WHERE order_id = OLD.order_id;
+
     IF (TG_OP = 'DELETE') THEN
-        RAISE EXCEPTION 'Khong duoc xoa mat hang da dat khoi don %', OLD.order_id;
-    END IF;
-
-    IF (NEW.order_id <> OLD.order_id
-        OR NEW.variant_id <> OLD.variant_id
-        OR NEW.quantity <> OLD.quantity
-        OR NEW.unit_price <> OLD.unit_price) THEN
-        RAISE EXCEPTION 'Khong duoc sua thong tin mat hang da chot trong don';
-    END IF;
-
-    IF (NEW.rating IS DISTINCT FROM OLD.rating) THEN
-        IF (OLD.rating IS NOT NULL) THEN
-            RAISE EXCEPTION 'Mat hang nay da duoc cham sao, khong the sua hoac go';
+        IF (v_order.order_status <> 'Pending confirmation'
+            OR v_order.voucher_id IS NOT NULL
+            OR EXISTS (SELECT 1 FROM payments WHERE order_id = OLD.order_id)) THEN
+            RAISE EXCEPTION 'Đơn % đã chốt (có voucher, thanh toán hoặc đã xử lý), không thể xóa món', OLD.order_id;
         END IF;
 
-        SELECT o.order_status
-        INTO v_order_status
-        FROM orders o
-        WHERE o.order_id = NEW.order_id;
+        -- Hoàn tồn kho cho món bị xóa khỏi đơn nháp
+        UPDATE variants
+        SET stock_quantity = stock_quantity + OLD.quantity
+        WHERE variant_id = OLD.variant_id;
 
-        IF (v_order_status <> 'Completed') THEN
-            RAISE EXCEPTION 'Chi duoc cham sao khi don hang da hoan thanh';
+        RETURN OLD;
+    END IF;
+
+    -- Không bao giờ cho sửa đơn hàng, biến thể hoặc đơn giá snapshot
+    IF (NEW.order_id IS DISTINCT FROM OLD.order_id
+        OR NEW.variant_id IS DISTINCT FROM OLD.variant_id
+        OR NEW.unit_price IS DISTINCT FROM OLD.unit_price) THEN
+        RAISE EXCEPTION 'Không được sửa đơn hàng, biến thể hoặc đơn giá đã chốt trong đơn %', OLD.order_id;
+    END IF;
+
+    -- Sửa số lượng: chỉ cho phép trước khi đơn áp voucher / tạo thanh toán
+    -- (Ràng buộc quantity > 0 và NOT NULL do CHECK/NOT NULL của bảng tự kiểm tra)
+    IF (NEW.quantity IS DISTINCT FROM OLD.quantity) THEN
+        IF (v_order.order_status <> 'Pending confirmation'
+            OR v_order.voucher_id IS NOT NULL
+            OR EXISTS (SELECT 1 FROM payments WHERE order_id = OLD.order_id)) THEN
+            RAISE EXCEPTION 'Đơn % đã chốt (có voucher, thanh toán hoặc đã xử lý), không thể sửa số lượng', OLD.order_id;
         END IF;
+
+        v_diff := NEW.quantity - OLD.quantity;
+
+        SELECT stock_quantity
+        INTO v_stock
+        FROM variants
+        WHERE variant_id = NEW.variant_id
+        FOR UPDATE;
+
+        IF (v_diff > 0 AND v_stock < v_diff) THEN
+            RAISE EXCEPTION 'Biến thể % không đủ hàng để tăng thêm % (còn %)',
+                NEW.variant_id, v_diff, v_stock;
+        END IF;
+
+        UPDATE variants
+        SET stock_quantity = stock_quantity - v_diff
+        WHERE variant_id = NEW.variant_id;
+    END IF;
+
+    -- Chấm sao: mỗi món chỉ được chấm 1 lần duy nhất sau khi đơn hoàn thành
+    IF (OLD.rating IS NOT NULL) THEN
+        RAISE EXCEPTION 'Món này đã được chấm sao, không thể chấm lại, sửa hoặc xóa sao';
+    END IF;
+
+    IF (NEW.rating IS NOT NULL AND v_order.order_status <> 'Completed') THEN
+        RAISE EXCEPTION 'Chỉ được chấm sao khi đơn % đã hoàn thành', NEW.order_id;
     END IF;
 
     RETURN NEW;
@@ -528,21 +709,25 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_trg_order_item_protect_and_rate();
 
 
+-- ---------------------------------------------------------------------
 -- 11. trg_review_check_completed
--- Chi cho phep viet binh luan khi don hang da Completed
+-- Chỉ cho phép thêm bình luận khi đơn đã hoàn thành (được bình luận nhiều lần).
+-- (Khóa ngoại ghép tới order_items đảm bảo món có trong đơn;
+--  fn_review_item kiểm tra đơn là của chính khách đó.)
+-- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION fn_trg_review_check_completed()
 RETURNS TRIGGER AS
 $$
 DECLARE
     v_order_status VARCHAR(30);
 BEGIN
-    SELECT o.order_status
+    SELECT order_status
     INTO v_order_status
-    FROM orders o
-    WHERE o.order_id = NEW.order_id;
+    FROM orders
+    WHERE order_id = NEW.order_id;
 
-    IF (v_order_status IS NULL OR v_order_status <> 'Completed') THEN
-        RAISE EXCEPTION 'Chi duoc binh luan khi don % da hoan thanh', NEW.order_id;
+    IF (v_order_status <> 'Completed') THEN
+        RAISE EXCEPTION 'Chỉ được bình luận khi đơn % đã hoàn thành', NEW.order_id;
     END IF;
 
     RETURN NEW;

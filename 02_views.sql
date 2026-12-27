@@ -83,7 +83,8 @@ SELECT
     o.order_id,
     o.shop_id,
     o.created_at,
-    SUM(oi.quantity * oi.unit_price) AS gross_revenue
+    SUM(oi.quantity * oi.unit_price) AS gross_revenue,
+    SUM(oi.quantity * oi.unit_price * oi.commission_rate) AS platform_commission
 FROM orders o
     JOIN order_items oi ON o.order_id = oi.order_id
 WHERE o.order_status = 'Completed'
@@ -97,7 +98,8 @@ SELECT
     s.shop_id,
     s.shop_name,
     COUNT(v.order_id) AS order_count,
-    COALESCE(SUM(v.gross_revenue), 0) AS total_revenue
+    COALESCE(SUM(v.gross_revenue), 0) AS total_revenue,
+    COALESCE(SUM(v.platform_commission), 0) AS total_commission
 FROM shops s
     LEFT JOIN v_order_revenue v ON s.shop_id = v.shop_id
 GROUP BY s.shop_id, s.shop_name
@@ -118,7 +120,8 @@ WITH RECURSIVE category_tree AS (
 completed_item_revenue AS (
     SELECT
         p.category_id,
-        SUM(oi.quantity * oi.unit_price) AS revenue
+        SUM(oi.quantity * oi.unit_price) AS revenue,
+        SUM(oi.quantity * oi.unit_price * oi.commission_rate) AS commission
     FROM orders o
         JOIN order_items oi ON oi.order_id = o.order_id
         JOIN variants v ON v.variant_id = oi.variant_id
@@ -129,7 +132,8 @@ completed_item_revenue AS (
 SELECT
     ct.root_id AS category_id,
     ct.root_name AS category_name,
-    COALESCE(SUM(r.revenue), 0) AS total_revenue
+    COALESCE(SUM(r.revenue), 0) AS total_revenue,
+    COALESCE(SUM(r.commission), 0) AS total_commission
 FROM category_tree ct
     LEFT JOIN completed_item_revenue r ON r.category_id = ct.sub_id
 GROUP BY ct.root_id, ct.root_name
@@ -142,7 +146,8 @@ CREATE OR REPLACE VIEW v_revenue_by_time AS
 SELECT
     DATE(v.created_at) AS order_date,
     COUNT(v.order_id) AS order_count,
-    COALESCE(SUM(v.gross_revenue), 0) AS total_revenue
+    COALESCE(SUM(v.gross_revenue), 0) AS total_revenue,
+    COALESCE(SUM(v.platform_commission), 0) AS total_commission
 FROM v_order_revenue v
 GROUP BY DATE(v.created_at)
 ORDER BY order_date ASC;

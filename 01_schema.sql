@@ -2,6 +2,9 @@
 -- SCHEMA CO SO DU LIEU - SAN THUONG MAI DIEN TU (PHIEN BAN CHINH SUA V1)
 -- Tong so bang: 14 bang (giu nguyen carts & cart_id quan he 1-1 voi accounts;
 -- loai bo 2 Partial Unique Index nang cao, chi dung rang buoc SQL chuan)
+-- Bo sung theo de bai: variants.sku (UNIQUE), variants.color, variants.size,
+-- orders.tracking_code (UNIQUE), categories.commission_rate,
+-- order_items.commission_rate (snapshot ti le hoa hong luc dat hang)
 -- ============================================================================
 
 -- 1. Accounts
@@ -53,12 +56,14 @@ CREATE TABLE categories (
     category_id SERIAL NOT NULL,
     parent_category_id INT,
     category_name VARCHAR(100) NOT NULL,
+    commission_rate NUMERIC(5, 4) NOT NULL DEFAULT 0,
     CONSTRAINT pk_categories PRIMARY KEY (category_id),
     CONSTRAINT fk_categories_parent FOREIGN KEY (parent_category_id)
         REFERENCES categories(category_id),
     CONSTRAINT chk_categories_parent CHECK (
         parent_category_id IS NULL OR parent_category_id <> category_id
-    )
+    ),
+    CONSTRAINT chk_categories_commission CHECK (commission_rate BETWEEN 0 AND 1)
 );
 
 -- 5. Products
@@ -82,11 +87,15 @@ CREATE TABLE products (
 CREATE TABLE variants (
     variant_id SERIAL NOT NULL,
     product_id INT NOT NULL,
+    sku VARCHAR(64) NOT NULL,
     type VARCHAR(100) NOT NULL,
+    color VARCHAR(50),
+    size VARCHAR(20),
     unit_price NUMERIC(12, 2) NOT NULL,
     stock_quantity INT NOT NULL DEFAULT 0,
     image_url TEXT,
     CONSTRAINT pk_variants PRIMARY KEY (variant_id),
+    CONSTRAINT uq_variants_sku UNIQUE (sku),
     CONSTRAINT fk_variants_product FOREIGN KEY (product_id)
         REFERENCES products(product_id),
     CONSTRAINT chk_variants_price CHECK (unit_price > 0),
@@ -153,6 +162,7 @@ CREATE TABLE orders (
     customer_id INT NOT NULL,
     voucher_id INT,
     shipment_id INT,
+    tracking_code VARCHAR(50),
     shipping_address VARCHAR(255) NOT NULL,
     shipping_fee NUMERIC(12, 2) NOT NULL DEFAULT 0,
     order_status VARCHAR(30) NOT NULL DEFAULT 'Pending confirmation',
@@ -160,6 +170,7 @@ CREATE TABLE orders (
     discount_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
     total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
     CONSTRAINT pk_orders PRIMARY KEY (order_id),
+    CONSTRAINT uq_orders_tracking_code UNIQUE (tracking_code),
     CONSTRAINT fk_orders_shop FOREIGN KEY (shop_id)
         REFERENCES shops(shop_id),
     CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id)
@@ -184,7 +195,7 @@ CREATE TABLE orders (
     ),
     CONSTRAINT chk_orders_shipment_required CHECK (
         order_status NOT IN ('In Transit', 'Delivered', 'Completed', 'Failed')
-        OR shipment_id IS NOT NULL
+        OR (shipment_id IS NOT NULL AND tracking_code IS NOT NULL)
     )
 );
 
@@ -194,6 +205,7 @@ CREATE TABLE order_items (
     variant_id INT NOT NULL,
     quantity INT NOT NULL,
     unit_price NUMERIC(12, 2) NOT NULL,
+    commission_rate NUMERIC(5, 4) NOT NULL DEFAULT 0,
     rating INT,
     CONSTRAINT pk_order_items PRIMARY KEY (order_id, variant_id),
     CONSTRAINT fk_order_items_order FOREIGN KEY (order_id)
@@ -202,6 +214,7 @@ CREATE TABLE order_items (
         REFERENCES variants(variant_id),
     CONSTRAINT chk_order_items_qty CHECK (quantity > 0),
     CONSTRAINT chk_order_items_price CHECK (unit_price > 0),
+    CONSTRAINT chk_order_items_commission CHECK (commission_rate BETWEEN 0 AND 1),
     CONSTRAINT chk_order_items_rating CHECK (rating IS NULL OR (rating BETWEEN 1 AND 5))
 );
 

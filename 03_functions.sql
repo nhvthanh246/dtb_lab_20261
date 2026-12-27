@@ -1,12 +1,12 @@
 -- ============================================================================
--- PHAN 1: CAC FUNCTION NGHIEP VU (DA RA SOAT & HOAN THIEN)
--- Giu nguyen quan he 1-1 Accounts - Carts; dung UNION cho CTE de quy.
--- FOR UPDATE dung o fn_add_to_cart va fn_place_order de khoa gio hang dong bo.
+-- PHẦN 1: CÁC FUNCTION NGHIỆP VỤ (ĐÃ RÀ SOÁT & HOÀN THIỆN)
+-- Giữ nguyên quan hệ 1-1 Accounts - Carts; dùng UNION cho CTE đệ quy.
+-- FOR UPDATE dùng ở fn_add_to_cart và fn_place_order để khóa giỏ hàng đồng bộ.
 -- ============================================================================
 
 -- 1. fn_search_products
--- Tim kiem va loc san pham theo tu khoa, cay danh muc da cap,
--- khoang gia thuc te cua bien the va diem danh gia toi thieu
+-- Tìm kiếm và lọc sản phẩm theo từ khóa, cây danh mục đa cấp,
+-- khoảng giá thực tế của biến thể và điểm đánh giá tối thiểu
 CREATE OR REPLACE FUNCTION fn_search_products(
     IN p_keyword VARCHAR DEFAULT NULL,
     IN p_category_id INT DEFAULT NULL,
@@ -85,8 +85,8 @@ STABLE;
 
 
 -- 2. fn_add_to_cart
--- Them bien the vao gio hang duy nhat (1-1) cua khach va cong don so luong.
--- Tra ve cart_id cua khach hang.
+-- Thêm biến thể vào giỏ hàng duy nhất (1-1) của khách và cộng dồn số lượng.
+-- Trả về cart_id của khách hàng.
 CREATE OR REPLACE FUNCTION fn_add_to_cart(
     IN p_customer_id INT,
     IN p_variant_id INT,
@@ -103,13 +103,13 @@ DECLARE
     v_current_qty INT;
     v_new_qty INT;
 BEGIN
-    -- Kiem tra so luong hop le
+    -- Kiểm tra số lượng hợp lệ
     IF (p_qty IS NULL OR p_qty <= 0) THEN
-        RAISE EXCEPTION 'So luong them vao gio phai lon hon 0';
+        RAISE EXCEPTION 'Số lượng thêm vào giỏ phải lớn hơn 0';
     END IF;
 
-    -- Kiem tra tai khoan, lay va khoa gio hang duy nhat (1-1) de chong bam dup
-    -- va dong bo voi fn_place_order
+    -- Kiểm tra tài khoản, lấy và khóa giỏ hàng duy nhất (1-1) để chống bấm đúp
+    -- và đồng bộ với fn_place_order
     SELECT a.status, c.cart_id
     INTO v_acc_status, v_cart_id
     FROM accounts a
@@ -118,14 +118,14 @@ BEGIN
     FOR UPDATE OF c;
 
     IF (v_cart_id IS NULL) THEN
-        RAISE EXCEPTION 'Khong tim thay tai khoan hoac gio hang cua khach hang %', p_customer_id;
+        RAISE EXCEPTION 'Không tìm thấy tài khoản hoặc giỏ hàng của khách hàng %', p_customer_id;
     END IF;
 
     IF (v_acc_status <> 'active') THEN
-        RAISE EXCEPTION 'Tai khoan khach hang dang bi khoa';
+        RAISE EXCEPTION 'Tài khoản khách hàng đang bị khóa';
     END IF;
 
-    -- Kiem tra bien the, san pham va shop dang mo ban
+    -- Kiểm tra biến thể, sản phẩm và shop đang mở bán
     SELECT v.stock_quantity, p.status, s.status
     INTO v_stock, v_prod_status, v_shop_status
     FROM variants v
@@ -134,14 +134,14 @@ BEGIN
     WHERE v.variant_id = p_variant_id;
 
     IF (v_stock IS NULL) THEN
-        RAISE EXCEPTION 'Khong tim thay bien the san pham %', p_variant_id;
+        RAISE EXCEPTION 'Không tìm thấy biến thể sản phẩm %', p_variant_id;
     END IF;
 
     IF (v_prod_status <> 'active' OR v_shop_status <> 'active') THEN
-        RAISE EXCEPTION 'San pham hoac gian hang hien khong mo ban';
+        RAISE EXCEPTION 'Sản phẩm hoặc gian hàng hiện không mở bán';
     END IF;
 
-    -- Kiem tra ton kho 1 lan duy nhat, sau do cong don hoac them moi vao cart_items
+    -- Kiểm tra tồn kho 1 lần duy nhất, sau đó cộng dồn hoặc thêm mới vào cart_items
     SELECT ci.quantity
     INTO v_current_qty
     FROM cart_items ci
@@ -151,7 +151,7 @@ BEGIN
     v_new_qty := COALESCE(v_current_qty, 0) + p_qty;
 
     IF (v_new_qty > v_stock) THEN
-        RAISE EXCEPTION 'So luong trong gio vuot qua ton kho hien co (%)', v_stock;
+        RAISE EXCEPTION 'Số lượng trong giỏ vượt quá tồn kho hiện có (%)', v_stock;
     END IF;
 
     IF (v_current_qty IS NOT NULL) THEN
@@ -171,8 +171,8 @@ LANGUAGE plpgsql;
 
 
 -- 3. fn_place_order
--- Dat tron goi 1 don hang cho 1 shop tu gio hang 1-1 cua khach.
--- Khi gio co nhieu shop, backend goi ham nay cho tung shop trong cung 1 transaction.
+-- Đặt trọn gói 1 đơn hàng cho 1 shop từ giỏ hàng 1-1 của khách.
+-- Khi giỏ có nhiều shop, backend gọi hàm này cho từng shop trong cùng 1 transaction.
 CREATE OR REPLACE FUNCTION fn_place_order(
     IN p_customer_id INT,
     IN p_shop_id INT,
@@ -191,12 +191,12 @@ DECLARE
     v_order_id INT;
     v_voucher_id INT;
 BEGIN
-    -- Gan mac dinh phi van chuyen = 0 neu truyen NULL
-    -- (Rang buoc shipping_fee >= 0 va method hop le do CHECK/NOT NULL cua bang tu kiem tra)
+    -- Gán mặc định phí vận chuyển = 0 nếu truyền NULL
+    -- (Ràng buộc shipping_fee >= 0 và method hợp lệ do CHECK/NOT NULL của bảng tự kiểm tra)
     v_shipping_fee := COALESCE(p_shipping_fee, 0);
 
-    -- Kiem tra tai khoan, lay va khoa gio hang (1-1).
-    -- Bam dat hang 2 lan: lan sau phai cho lan truoc xong, luc do gio da trong.
+    -- Kiểm tra tài khoản, lấy và khóa giỏ hàng (1-1).
+    -- Bấm đặt hàng 2 lần: lần sau phải chờ lần trước xong, lúc đó giỏ đã trống.
     SELECT a.status, c.cart_id
     INTO v_acc_status, v_cart_id
     FROM accounts a
@@ -205,14 +205,14 @@ BEGIN
     FOR UPDATE OF c;
 
     IF (v_cart_id IS NULL) THEN
-        RAISE EXCEPTION 'Khong tim thay tai khoan hoac gio hang cua khach hang %', p_customer_id;
+        RAISE EXCEPTION 'Không tìm thấy tài khoản hoặc giỏ hàng của khách hàng %', p_customer_id;
     END IF;
 
     IF (v_acc_status <> 'active') THEN
-        RAISE EXCEPTION 'Tai khoan khach hang dang bi khoa, khong the dat hang';
+        RAISE EXCEPTION 'Tài khoản khách hàng đang bị khóa, không thể đặt hàng';
     END IF;
 
-    -- Kiem tra gio hang co mat hang thuoc p_shop_id truoc khi tao don
+    -- Kiểm tra giỏ hàng có mặt hàng thuộc p_shop_id trước khi tạo đơn
     IF NOT EXISTS (
         SELECT 1
         FROM cart_items ci
@@ -221,10 +221,10 @@ BEGIN
         WHERE ci.cart_id = v_cart_id
             AND p.shop_id = p_shop_id
     ) THEN
-        RAISE EXCEPTION 'Khong co mat hang nao thuoc shop % trong gio hang', p_shop_id;
+        RAISE EXCEPTION 'Không có mặt hàng nào thuộc shop % trong giỏ hàng', p_shop_id;
     END IF;
 
-    -- Xac dinh va kiem tra dia chi giao hang thuoc khach hang
+    -- Xác định và kiểm tra địa chỉ giao hàng thuộc khách hàng
     IF (p_shipping_address IS NULL OR TRIM(p_shipping_address) = '') THEN
         SELECT ad.address_name
         INTO v_shipping_address
@@ -233,7 +233,7 @@ BEGIN
             AND ad.is_default = TRUE;
 
         IF (v_shipping_address IS NULL) THEN
-            RAISE EXCEPTION 'Khach hang chua co dia chi giao hang mac dinh';
+            RAISE EXCEPTION 'Khách hàng chưa có địa chỉ giao hàng mặc định';
         END IF;
     ELSE
         v_shipping_address := TRIM(p_shipping_address);
@@ -244,17 +244,17 @@ BEGIN
             WHERE ad.account_id = p_customer_id
                 AND ad.address_name = v_shipping_address
         ) THEN
-            RAISE EXCEPTION 'Dia chi giao hang khong thuoc tai khoan khach hang';
+            RAISE EXCEPTION 'Địa chỉ giao hàng không thuộc tài khoản khách hàng';
         END IF;
     END IF;
 
-    -- Buoc 1: Tao don hang (DEFAULT bang + trg_order_apply_voucher tu gan discount_amount = 0, total_amount = shipping_fee)
+    -- Bước 1: Tạo đơn hàng (DEFAULT bảng + trg_order_apply_voucher tự gán discount_amount = 0, total_amount = shipping_fee)
     INSERT INTO orders (shop_id, customer_id, shipping_address, shipping_fee)
     VALUES (p_shop_id, p_customer_id, v_shipping_address, v_shipping_fee)
     RETURNING order_id INTO v_order_id;
 
-    -- Buoc 2: Chep cac mat hang cua shop vao order_items theo thu tu variant_id
-    -- (khoa cung thu tu trong trigger 4 de tranh deadlock khi nhieu khach dat dong thoi)
+    -- Bước 2: Chép các mặt hàng của shop vào order_items theo thứ tự variant_id
+    -- (khóa cùng thứ tự trong trigger 4 để tránh deadlock khi nhiều khách đặt đồng thời)
     INSERT INTO order_items (order_id, variant_id, quantity, unit_price)
     SELECT
         v_order_id,
@@ -268,7 +268,7 @@ BEGIN
         AND p.shop_id = p_shop_id
     ORDER BY ci.variant_id;
 
-    -- Buoc 3: Ap dung voucher (neu co) sau khi da co order_items
+    -- Bước 3: Áp dụng voucher (nếu có) sau khi đã có order_items
     IF (p_voucher_code IS NOT NULL AND TRIM(p_voucher_code) <> '') THEN
         SELECT vc.voucher_id
         INTO v_voucher_id
@@ -276,7 +276,7 @@ BEGIN
         WHERE vc.code = TRIM(p_voucher_code);
 
         IF (v_voucher_id IS NULL) THEN
-            RAISE EXCEPTION 'Khong tim thay ma voucher %', p_voucher_code;
+            RAISE EXCEPTION 'Không tìm thấy mã voucher %', p_voucher_code;
         END IF;
 
         UPDATE orders
@@ -284,11 +284,11 @@ BEGIN
         WHERE order_id = v_order_id;
     END IF;
 
-    -- Buoc 4: Tao thanh toan ban dau (trg_payment_validate tu dien amount = total_amount cua don)
+    -- Bước 4: Tạo thanh toán ban đầu (trg_payment_validate tự điền amount = total_amount của đơn)
     INSERT INTO payments (order_id, method)
     VALUES (v_order_id, TRIM(p_payment_method));
 
-    -- Buoc 5: Xoa chi cac mat hang vua dat khoi cart_items (khong xoa carts)
+    -- Bước 5: Xóa chỉ các mặt hàng vừa đặt khỏi cart_items (không xóa carts)
     DELETE FROM cart_items
     WHERE cart_id = v_cart_id
         AND variant_id IN (
@@ -304,7 +304,7 @@ LANGUAGE plpgsql;
 
 
 -- 4. fn_review_item
--- Xac thuc dung chu don hang & mat hang thuoc don, sau do cham sao va/hoac them binh luan
+-- Xác thực đúng chủ đơn hàng & mặt hàng thuộc đơn, sau đó chấm sao và/hoặc thêm bình luận
 CREATE OR REPLACE FUNCTION fn_review_item(
     IN p_customer_id INT,
     IN p_order_id INT,
@@ -318,15 +318,15 @@ DECLARE
     v_owner_id INT;
     v_has_comment BOOLEAN;
 BEGIN
-    -- Kiem tra 1 lan duy nhat xem co noi dung binh luan hop le hay khong
+    -- Kiểm tra 1 lần duy nhất xem có nội dung bình luận hợp lệ hay không
     v_has_comment := (p_comment IS NOT NULL AND TRIM(p_comment) <> '');
 
-    -- Phai truyen it nhat 1 trong 2: so sao hoac binh luan
+    -- Phải truyền ít nhất 1 trong 2: số sao hoặc bình luận
     IF (p_stars IS NULL AND NOT v_has_comment) THEN
-        RAISE EXCEPTION 'Phai cung cap so sao danh gia hoac noi dung binh luan';
+        RAISE EXCEPTION 'Phải cung cấp số sao đánh giá hoặc nội dung bình luận';
     END IF;
 
-    -- Kiem tra don hang va mat hang trong 1 truy van duy nhat
+    -- Kiểm tra đơn hàng và mặt hàng trong 1 truy vấn duy nhất
     SELECT o.customer_id
     INTO v_owner_id
     FROM orders o
@@ -335,15 +335,15 @@ BEGIN
         AND oi.variant_id = p_variant_id;
 
     IF (v_owner_id IS NULL) THEN
-        RAISE EXCEPTION 'Khong tim thay mat hang % trong don hang %', p_variant_id, p_order_id;
+        RAISE EXCEPTION 'Không tìm thấy mặt hàng % trong đơn hàng %', p_variant_id, p_order_id;
     END IF;
 
-    -- Dung IS DISTINCT FROM de chan ca truong hop p_customer_id IS NULL
+    -- Dùng IS DISTINCT FROM để chặn cả trường hợp p_customer_id IS NULL
     IF (v_owner_id IS DISTINCT FROM p_customer_id) THEN
-        RAISE EXCEPTION 'Don hang % khong thuoc ve khach hang %', p_order_id, p_customer_id;
+        RAISE EXCEPTION 'Đơn hàng % không thuộc về khách hàng %', p_order_id, p_customer_id;
     END IF;
 
-    -- Cham sao (neu co)
+    -- Chấm sao (nếu có)
     IF (p_stars IS NOT NULL) THEN
         UPDATE order_items
         SET rating = p_stars
@@ -351,7 +351,7 @@ BEGIN
             AND variant_id = p_variant_id;
     END IF;
 
-    -- Them binh luan (neu co; dung CLOCK_TIMESTAMP de tranh trung PK khi goi 2 lan trong 1 transaction)
+    -- Thêm bình luận (nếu có; dùng CLOCK_TIMESTAMP để tránh trùng PK khi gọi 2 lần trong 1 transaction)
     IF (v_has_comment) THEN
         INSERT INTO reviews (order_id, variant_id, created_at, comment)
         VALUES (p_order_id, p_variant_id, CLOCK_TIMESTAMP(), TRIM(p_comment));
@@ -362,12 +362,12 @@ LANGUAGE plpgsql;
 
 
 -- ============================================================================
--- PHAN 2: CAC FUNCTION BAO CAO & THONG KE THEO KHOANG THOI GIAN
--- Thong nhat doanh so hang hoa truoc giam gia, khong gom phi van chuyen
+-- PHẦN 2: CÁC FUNCTION BÁO CÁO & THỐNG KÊ THEO KHOẢNG THỜI GIAN
+-- Thống nhất doanh số hàng hóa trước giảm giá, không gồm phí vận chuyển
 -- ============================================================================
 
 -- 5. fn_revenue_by_shop
--- Thong ke doanh so va so don hoan thanh theo tung shop trong khoang ngay (kiem Top Shops)
+-- Thống kê doanh số và số đơn hoàn thành theo từng shop trong khoảng ngày (kiêm Top Shops)
 CREATE OR REPLACE FUNCTION fn_revenue_by_shop(
     IN p_from_date DATE,
     IN p_to_date DATE
@@ -376,16 +376,17 @@ RETURNS TABLE (
     shop_id INT,
     shop_name VARCHAR(150),
     order_count BIGINT,
-    total_revenue NUMERIC
+    total_revenue NUMERIC,
+    total_commission NUMERIC
 ) AS
 $$
 BEGIN
     IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
-        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+        RAISE EXCEPTION 'Phải cung cấp đầy đủ ngày bắt đầu và ngày kết thúc';
     END IF;
 
     IF (p_from_date > p_to_date) THEN
-        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+        RAISE EXCEPTION 'Ngày bắt đầu không được lớn hơn ngày kết thúc';
     END IF;
 
     RETURN QUERY
@@ -393,7 +394,8 @@ BEGIN
         s.shop_id,
         s.shop_name,
         COUNT(v.order_id) AS order_count,
-        COALESCE(SUM(v.gross_revenue), 0) AS total_revenue
+        COALESCE(SUM(v.gross_revenue), 0) AS total_revenue,
+        COALESCE(SUM(v.platform_commission), 0) AS total_commission
     FROM shops s
         LEFT JOIN v_order_revenue v ON s.shop_id = v.shop_id
             AND v.created_at >= p_from_date
@@ -407,7 +409,7 @@ STABLE;
 
 
 -- 6. fn_revenue_by_category
--- Thong ke doanh so theo danh muc trong khoang ngay, cong don de quy danh muc con len cha
+-- Thống kê doanh số theo danh mục trong khoảng ngày, cộng dồn đệ quy danh mục con lên cha
 CREATE OR REPLACE FUNCTION fn_revenue_by_category(
     IN p_from_date DATE,
     IN p_to_date DATE
@@ -415,16 +417,17 @@ CREATE OR REPLACE FUNCTION fn_revenue_by_category(
 RETURNS TABLE (
     category_id INT,
     category_name VARCHAR(100),
-    total_revenue NUMERIC
+    total_revenue NUMERIC,
+    total_commission NUMERIC
 ) AS
 $$
 BEGIN
     IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
-        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+        RAISE EXCEPTION 'Phải cung cấp đầy đủ ngày bắt đầu và ngày kết thúc';
     END IF;
 
     IF (p_from_date > p_to_date) THEN
-        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+        RAISE EXCEPTION 'Ngày bắt đầu không được lớn hơn ngày kết thúc';
     END IF;
 
     RETURN QUERY
@@ -439,7 +442,8 @@ BEGIN
     completed_item_revenue AS (
         SELECT
             p.category_id,
-            SUM(oi.quantity * oi.unit_price) AS revenue
+            SUM(oi.quantity * oi.unit_price) AS revenue,
+            SUM(oi.quantity * oi.unit_price * oi.commission_rate) AS commission
         FROM orders o
             JOIN order_items oi ON oi.order_id = o.order_id
             JOIN variants v ON v.variant_id = oi.variant_id
@@ -452,7 +456,8 @@ BEGIN
     SELECT
         ct.root_id AS category_id,
         ct.root_name AS category_name,
-        COALESCE(SUM(r.revenue), 0) AS total_revenue
+        COALESCE(SUM(r.revenue), 0) AS total_revenue,
+        COALESCE(SUM(r.commission), 0) AS total_commission
     FROM category_tree ct
         LEFT JOIN completed_item_revenue r ON r.category_id = ct.sub_id
     GROUP BY ct.root_id, ct.root_name
@@ -464,7 +469,7 @@ STABLE;
 
 
 -- 7. fn_revenue_by_time
--- Chuoi thoi gian doanh so theo ngay ('day') hoac thang ('month'), toan san hoac 1 shop
+-- Chuỗi thời gian doanh số theo ngày ('day') hoặc tháng ('month'), toàn sàn hoặc 1 shop
 CREATE OR REPLACE FUNCTION fn_revenue_by_time(
     IN p_from_date DATE,
     IN p_to_date DATE,
@@ -474,27 +479,29 @@ CREATE OR REPLACE FUNCTION fn_revenue_by_time(
 RETURNS TABLE (
     period DATE,
     order_count BIGINT,
-    total_revenue NUMERIC
+    total_revenue NUMERIC,
+    total_commission NUMERIC
 ) AS
 $$
 BEGIN
     IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
-        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+        RAISE EXCEPTION 'Phải cung cấp đầy đủ ngày bắt đầu và ngày kết thúc';
     END IF;
 
     IF (p_from_date > p_to_date) THEN
-        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+        RAISE EXCEPTION 'Ngày bắt đầu không được lớn hơn ngày kết thúc';
     END IF;
 
     IF (p_granularity IS NULL OR p_granularity NOT IN ('day', 'month')) THEN
-        RAISE EXCEPTION 'p_granularity chi chap nhan day hoac month';
+        RAISE EXCEPTION 'p_granularity chỉ chấp nhận day hoặc month';
     END IF;
 
     RETURN QUERY
     SELECT
         DATE(DATE_TRUNC(p_granularity, v.created_at)) AS period,
         COUNT(v.order_id) AS order_count,
-        COALESCE(SUM(v.gross_revenue), 0) AS total_revenue
+        COALESCE(SUM(v.gross_revenue), 0) AS total_revenue,
+        COALESCE(SUM(v.platform_commission), 0) AS total_commission
     FROM v_order_revenue v
     WHERE v.created_at >= p_from_date
         AND v.created_at < p_to_date + 1
@@ -508,7 +515,7 @@ STABLE;
 
 
 -- 8. fn_top_products
--- Top n san pham ban chay nhat (toan san hoac theo 1 shop) trong khoang ngay
+-- Top n sản phẩm bán chạy nhất (toàn sàn hoặc theo 1 shop) trong khoảng ngày
 CREATE OR REPLACE FUNCTION fn_top_products(
     IN p_top_n INT,
     IN p_from_date DATE,
@@ -525,15 +532,15 @@ RETURNS TABLE (
 $$
 BEGIN
     IF (p_top_n IS NULL OR p_top_n <= 0) THEN
-        RAISE EXCEPTION 'p_top_n phai lon hon 0';
+        RAISE EXCEPTION 'p_top_n phải lớn hơn 0';
     END IF;
 
     IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
-        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+        RAISE EXCEPTION 'Phải cung cấp đầy đủ ngày bắt đầu và ngày kết thúc';
     END IF;
 
     IF (p_from_date > p_to_date) THEN
-        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+        RAISE EXCEPTION 'Ngày bắt đầu không được lớn hơn ngày kết thúc';
     END IF;
 
     RETURN QUERY
@@ -562,7 +569,7 @@ STABLE;
 
 
 -- 9. fn_cancel_rate
--- Tinh tong so don, so don huy va ti le huy don (%) toan san hoac theo 1 shop
+-- Tính tổng số đơn, số đơn hủy và tỉ lệ hủy đơn (%) toàn sàn hoặc theo 1 shop
 CREATE OR REPLACE FUNCTION fn_cancel_rate(
     IN p_from_date DATE,
     IN p_to_date DATE,
@@ -576,11 +583,11 @@ RETURNS TABLE (
 $$
 BEGIN
     IF (p_from_date IS NULL OR p_to_date IS NULL) THEN
-        RAISE EXCEPTION 'Phai cung cap day du ngay bat dau va ngay ket thuc';
+        RAISE EXCEPTION 'Phải cung cấp đầy đủ ngày bắt đầu và ngày kết thúc';
     END IF;
 
     IF (p_from_date > p_to_date) THEN
-        RAISE EXCEPTION 'Ngay bat dau khong duoc lon hon ngay ket thuc';
+        RAISE EXCEPTION 'Ngày bắt đầu không được lớn hơn ngày kết thúc';
     END IF;
 
     RETURN QUERY

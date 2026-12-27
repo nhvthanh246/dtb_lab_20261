@@ -200,11 +200,13 @@ BEGIN
     -- Bước 2: đọc và khóa dòng biến thể (chỉ khóa variants).
     -- Người mua sau phải chờ người trước xong rồi mới đọc được tồn kho mới.
     SELECT v.unit_price, v.stock_quantity, p.shop_id,
-           p.status AS product_status, s.status AS shop_status
+           p.status AS product_status, s.status AS shop_status,
+           c.commission_rate
     INTO v_item
     FROM variants v
         JOIN products p ON p.product_id = v.product_id
         JOIN shops s ON s.shop_id = p.shop_id
+        JOIN categories c ON c.category_id = p.category_id
     WHERE v.variant_id = NEW.variant_id
     FOR UPDATE OF v;
 
@@ -231,8 +233,9 @@ BEGIN
     SET stock_quantity = stock_quantity - NEW.quantity
     WHERE variant_id = NEW.variant_id;
 
-    -- Bước 4: lưu giá hiện tại (bỏ qua giá client gửi), chưa có sao
+    -- Bước 4: lưu giá và tỉ lệ hoa hồng hiện tại (bỏ qua giá trị client gửi), chưa có sao
     NEW.unit_price := v_item.unit_price;
+    NEW.commission_rate := v_item.commission_rate;
     NEW.rating := NULL;
 
     RETURN NEW;
@@ -525,10 +528,11 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- Đã bàn giao vận chuyển hoặc đã hủy thì không đổi đơn vị vận chuyển
+    -- Đã bàn giao vận chuyển hoặc đã hủy thì không đổi đơn vị vận chuyển và mã vận đơn
     IF (OLD.order_status IN ('In Transit', 'Delivered', 'Completed', 'Failed', 'Canceled')
-        AND NEW.shipment_id IS DISTINCT FROM OLD.shipment_id) THEN
-        RAISE EXCEPTION 'Đơn % ở trạng thái %, không thể đổi đơn vị vận chuyển', OLD.order_id, OLD.order_status;
+        AND (NEW.shipment_id IS DISTINCT FROM OLD.shipment_id
+             OR NEW.tracking_code IS DISTINCT FROM OLD.tracking_code)) THEN
+        RAISE EXCEPTION 'Đơn % ở trạng thái %, không thể đổi đơn vị vận chuyển hoặc mã vận đơn', OLD.order_id, OLD.order_status;
     END IF;
 
     IF (NEW.order_status = OLD.order_status) THEN
@@ -569,7 +573,7 @@ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_order_status_transition ON orders;
 CREATE TRIGGER trg_order_status_transition
-BEFORE INSERT OR UPDATE OF order_status, shipment_id ON orders
+BEFORE INSERT OR UPDATE OF order_status, shipment_id, tracking_code ON orders
 FOR EACH ROW
 EXECUTE FUNCTION fn_trg_order_status_transition();
 
@@ -652,8 +656,9 @@ BEGIN
     -- Không bao giờ cho sửa đơn hàng, biến thể hoặc đơn giá snapshot
     IF (NEW.order_id IS DISTINCT FROM OLD.order_id
         OR NEW.variant_id IS DISTINCT FROM OLD.variant_id
-        OR NEW.unit_price IS DISTINCT FROM OLD.unit_price) THEN
-        RAISE EXCEPTION 'Không được sửa đơn hàng, biến thể hoặc đơn giá đã chốt trong đơn %', OLD.order_id;
+        OR NEW.unit_price IS DISTINCT FROM OLD.unit_price
+        OR NEW.commission_rate IS DISTINCT FROM OLD.commission_rate) THEN
+        RAISE EXCEPTION 'Không được sửa đơn hàng, biến thể, đơn giá hoặc tỉ lệ hoa hồng đã chốt trong đơn %', OLD.order_id;
     END IF;
 
     -- Sửa số lượng: chỉ cho phép trước khi đơn áp voucher / tạo thanh toán
